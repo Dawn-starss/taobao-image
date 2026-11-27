@@ -1,4 +1,4 @@
-import type { AssetKind, Brief } from './types.ts';
+import type { Asset, AssetKind, Brief, DesignDna } from './types.ts';
 import { ARK_PROMPT_CHAR_LIMIT } from './ark.ts';
 
 export const ASSET_DEFINITIONS: Array<{ kind: AssetKind; role: string; width: number; height: number }> = [
@@ -73,6 +73,41 @@ export function buildAssetPrompt(kind: AssetKind, role: string, brief: Brief, cu
   while (prompt.length > ARK_PROMPT_CHAR_LIMIT && optional.length) {
     optional.pop();
     prompt = join([...head, ...optional, ...tail]);
+  }
+  return prompt;
+}
+
+function backgroundDirection(asset: Asset): string {
+  if (asset.kind === 'sku' || asset.layout?.templateId === 'clean' || asset.role === '白底主图') {
+    return '纯净的浅色无缝背景，柔和均匀的顶光，台面干净，不出现任何投影杂物';
+  }
+  if (asset.layout?.templateId === 'poster' || asset.role === '首屏海报' || asset.role === '场景主图') {
+    return '有层次的氛围场景背景，暖色光感，台面与远处景深分明，主体区域保持空旷';
+  }
+  return '简洁的杂志式背景，留出大面积干净台面与文字安全区，光影克制';
+}
+
+/**
+ * 严格一致模式的空背景提示词：只生成背景，不把商品图交给模型。
+ * 明确禁止商品、人手、文字与品牌标识，避免模型把场景物件误当成商品或编造信息。
+ */
+export function buildBackgroundPrompt(asset: Asset, brief: Brief, dna?: DesignDna, customPrompt?: string): string {
+  const usage = asset.kind === 'main'
+    ? '淘宝商品主图（800x800 方形）'
+    : asset.kind === 'detail'
+      ? '淘宝详情页（750x1000 竖版）'
+      : '淘宝 SKU 图（800x800 方形）';
+  const style = brief.style ? '整体风格为' + brief.style : '整体风格简洁克制';
+  const scene = dna ? '场景方向：' + clip(dna.scene + '，' + dna.lighting, 90) : '';
+  const custom = customPrompt ? '补充要求：' + clip(customPrompt, 80) : '';
+  const head = '生成一张只包含空场景的背景图，用于' + usage + '。' + backgroundDirection(asset) + '。' + style + '。';
+  const tail = '画面中不出现商品、包装、人物、手部、文字、水印、二维码、logo 或品牌标识；不要添加任何具体商品，不要编造材质、规格或功效。';
+  const parts = [head, scene, custom, tail].filter(Boolean);
+  let prompt = parts.join(' ');
+  while (prompt.length > ARK_PROMPT_CHAR_LIMIT && custom) {
+    parts.pop();
+    prompt = parts.join(' ');
+    break;
   }
   return prompt;
 }

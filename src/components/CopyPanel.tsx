@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react'
-import type { ListingCopy } from '../types'
+import type { ListingCopy } from '../types' // copy field lock only blocks AI overwrite
 import { Icon } from './Icon'
 
-export function CopyPanel({ copy, busy, onSave, onRegenerate, notify }: {
-  copy: ListingCopy | null; busy: boolean; onSave: (copy: ListingCopy) => void; onRegenerate: () => void; notify: (message: string) => void
+export function CopyPanel({ copy, busy, locked, onSave, onRegenerate, onToggleLock, notify }: {
+  copy: ListingCopy | null; busy: boolean; locked: boolean; onSave: (copy: ListingCopy) => void; onRegenerate: () => void; onToggleLock: () => void; notify: (message: string) => void
 }) {
   const [draft, setDraft] = useState<ListingCopy | null>(copy)
   const [tab, setTab] = useState<'title'|'points'|'detail'>('title')
@@ -12,7 +12,8 @@ export function CopyPanel({ copy, busy, onSave, onRegenerate, notify }: {
   const update = (next: ListingCopy) => { setDraft(next); onSave(next) }
   const copyText = (text: string) => { void navigator.clipboard.writeText(text).then(() => notify('已复制到剪贴板')) }
   return <aside className="copy-panel">
-    <div className="panel-title"><div><h2>上架文案</h2><span className="ai-label">可编辑</span></div><button className="icon-button" onClick={onRegenerate} disabled={busy} title="重新生成文案"><Icon name="refresh" size={17}/></button></div>
+    <div className="panel-title"><div><h2>上架文案</h2><span className="ai-label">可编辑</span></div><div className="copy-lock-actions"><button className={'icon-button copy-lock' + (locked ? ' active' : '')} onClick={onToggleLock} title={locked ? '文案已锁定，AI 不会覆盖；点击解锁' : '锁定文案，避免被方案或 AI 覆盖'}><Icon name="lock" size={15}/></button><button className="icon-button" onClick={onRegenerate} disabled={busy || locked} title={locked ? '文案字段已锁定，请先解锁' : '重新生成文案'}><Icon name="refresh" size={17}/></button></div></div>
+    {locked && <div className="copy-locked-note"><Icon name="lock" size={12}/> 文案已锁定：生成方案/AI 不会覆盖，仍可手动编辑</div>}
     <div className="copy-tabs"><button className={tab === 'title' ? 'active' : ''} onClick={() => setTab('title')}>标题</button><button className={tab === 'points' ? 'active' : ''} onClick={() => setTab('points')}>卖点</button><button className={tab === 'detail' ? 'active' : ''} onClick={() => setTab('detail')}>详情</button></div>
     <div className="copy-content">
       {tab === 'title' && <>

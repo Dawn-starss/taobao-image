@@ -7,8 +7,10 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import sharp from 'sharp';
 import { createApp } from '../server/app.ts';
+import { PROJECT_SCHEMA_VERSION } from '../server/project.ts';
 import type { RuntimeConfig } from '../server/config.ts';
 import type { Project } from '../server/types.ts';
+import { safeMaskPng } from './prepare-helper.ts';
 
 const config: RuntimeConfig = {
   apiKey: 'never-send-this-secret',
@@ -17,12 +19,32 @@ const config: RuntimeConfig = {
   aiConfigured: false,
   textConfigured: false,
   visionConfigured: false,
+  imageBudget: 60,
   requestTimeoutMs: 100,
 };
 
 const brief = {
   category: '发夹', brand: '小山', style: '法式简约', audience: '日常通勤', extraInfo: '未经确认的抗敏材质',
 };
+
+async function prepareAndConfirm(request: (pathname: string, init?: RequestInit) => Promise<Response>, projectId: string): Promise<void> {
+  const prepared = await request(`/api/projects/${projectId}/prepare`, { method: 'POST' });
+  const preparedText = await prepared.text();
+  assert.equal(prepared.status, 200, preparedText);
+  const result = JSON.parse(preparedText) as { masks: Array<{ skuId: string; status: string }> };
+  for (const mask of result.masks) {
+    if (mask.status === 'confirmed') continue;
+    const auto = await request(`/api/projects/${projectId}/skus/${mask.skuId}/mask/auto`, { method: 'POST' });
+    const autoText = await auto.text();
+    assert.equal(auto.status, 200, autoText);
+    const payload = JSON.parse(autoText) as { width: number; height: number };
+    const png = await safeMaskPng(payload.width, payload.height);
+    const saved = await request(`/api/projects/${projectId}/skus/${mask.skuId}/mask`, { method: 'PUT', headers: { 'Content-Type': 'image/png' }, body: new Uint8Array(png) });
+    assert.equal(saved.status, 200, await saved.text());
+    const confirmed = await request(`/api/projects/${projectId}/skus/${mask.skuId}/mask/confirm`, { method: 'POST' });
+    assert.equal(confirmed.status, 200, await confirmed.text());
+  }
+}
 
 test('项目 API 可离线生成 16 张 JPG、导出 ZIP 并安全删除', { timeout: 60_000 }, async (t) => {
   const dataRoot = await mkdtemp(path.join(tmpdir(), 'listing-api-'));
@@ -42,7 +64,7 @@ test('项目 API 可离线生成 16 张 JPG、导出 ZIP 并安全删除', { tim
   assert.equal(healthResponse.status, 200);
   const healthText = await healthResponse.text();
   assert.doesNotMatch(healthText, /never-send-this-secret|apiKey/);
-  assert.deepEqual(JSON.parse(healthText), { ok: true, aiConfigured: false, textConfigured: false, visionConfigured: false, mode: 'offline' });
+  assert.deepEqual(JSON.parse(healthText), { ok: true, aiConfigured: false, textConfigured: false, visionConfigured: false, imageBudget: 60, mode: 'offline' });
 
   const source = await sharp({ create: { width: 360, height: 280, channels: 3, background: '#b65b50' } }).png().toBuffer();
   const form = new FormData();
@@ -54,7 +76,7 @@ test('项目 API 可离线生成 16 张 JPG、导出 ZIP 并安全删除', { tim
   assert.equal(createdResponse.status, 201, createdText);
   let project = JSON.parse(createdText) as Project;
   assert.equal(project.status, 'draft');
-  assert.equal(project.schemaVersion, 3);
+  assert.equal(project.schemaVersion, PROJECT_SCHEMA_VERSION);
   assert.equal(project.skus.length, 1);
   assert.equal(project.assets.length, 16);
   assert.equal(project.assets.filter((item) => item.kind === 'main').length, 5);
@@ -70,6 +92,7 @@ test('项目 API 可离线生成 16 张 JPG、导出 ZIP 并安全删除', { tim
   assert.equal(invalidPatch.status, 400);
   assert.equal(typeof (await invalidPatch.json()).error, 'string');
 
+  await prepareAndConfirm(request, project.id);
   const generatedResponse = await request(`/api/projects/${project.id}/generate`, { method: 'POST' });
   assert.equal(generatedResponse.status, 202);
   assert.equal((await generatedResponse.json()).status, 'generating');
@@ -135,10 +158,20 @@ test('项目 API 可离线生成 16 张 JPG、导出 ZIP 并安全删除', { tim
   aiForm.append('images', new Blob([new Uint8Array(source).buffer], { type: 'image/png' }), 'source.png');
   aiForm.append('brief', JSON.stringify(brief));
   aiForm.append('generationMode', 'ai');
+  aiForm.append('assetPlan', JSON.stringify({ main: 1, detail: 0, skuPerSku: 0 }));
   const aiProject = await (await request('/api/projects', { method: 'POST', body: aiForm })).json() as Project;
+  await prepareAndConfirm(request, aiProject.id);
   const aiGenerate = await request(`/api/projects/${aiProject.id}/generate`, { method: 'POST' });
-  assert.equal(aiGenerate.status, 409);
-  assert.match((await aiGenerate.json()).error, /AI 图片生成未配置/);
+  // 严格一致（默认）优先：即使生成方式选了 AI，没有图像模型也不会静默调用，而是本地合成。
+  assert.equal(aiGenerate.status, 202);
+  let aiFinal = aiProject;
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    aiFinal = await (await request(`/api/projects/${aiProject.id}`)).json() as Project;
+    if (aiFinal.status === 'completed' || aiFinal.status === 'failed') break;
+    await delay(75);
+  }
+  assert.equal(aiFinal.status, 'completed', aiFinal.error);
+  assert.ok(aiFinal.assets.every((asset) => asset.provider === 'sharp-offline' && !asset.aiCreative));
 });
 
 test('双 SKU 项目离线生成时主推图与各 SKU 图使用正确的独立来源图', { timeout: 60_000 }, async (t) => {
@@ -183,6 +216,7 @@ test('双 SKU 项目离线生成时主推图与各 SKU 图使用正确的独立�
   assert.equal(project.heroSkuId, 'sku-b');
   assert.equal(project.assets.find((asset) => asset.kind === 'main')?.skuIds[0], 'sku-b');
   assert.ok(project.assets.every((asset) => asset.skuIds.length === 1));
+  await prepareAndConfirm(request, project.id);
   assert.equal((await request(`/api/projects/${project.id}/generate`, { method: 'POST' })).status, 202);
   for (let attempt = 0; attempt < 200; attempt += 1) {
     project = await (await request(`/api/projects/${project.id}`)).json() as Project;

@@ -167,6 +167,14 @@ export function SettingsPanel({ health, onSaved, onClose, notify }: {
       </div>
 
       <div className="settings-section">
+        <h3>视觉审稿 <span>可选，不填则只做本地结构检查</span></h3>
+        <div className="settings-grid">
+          <label className="full">视觉模型<input value={settings.visionModel} onChange={e => set('visionModel', e.target.value)} placeholder="gpt-4o / qwen-vl-max"/></label>
+        </div>
+        <p className="settings-hint">复用上方 API 地址与 Key。审稿会把成品图与商品原图一起发给视觉模型，只判断一致性、完整性与文字安全区，不会编造商品事实。</p>
+      </div>
+
+      <div className="settings-section">
         <h3>默认生成方式</h3>
         <select value={settings.generationMode} onChange={e => set('generationMode', e.target.value as AppSettings['generationMode'])}>
           <option value="auto">智能选择（有图像模型用 AI，否则离线）</option>

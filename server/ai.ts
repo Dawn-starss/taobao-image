@@ -1,10 +1,11 @@
-import { readFile } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import sharp from 'sharp';
 import type { RuntimeConfig } from './config.ts';
+import { requestImageGeneration, type ImageReference, type ImageRequestRecord } from './imageAdapter.ts';
 import { listingCopySchema } from './schemas.ts';
-import type { Asset, ListingCopy, Project } from './types.ts';
-import { ARK_PROMPT_CHAR_LIMIT, arkRequestExtras, referenceImageMime, requestImageSize } from './ark.ts';
+import type { Asset, AssetUsage, ListingCopy, Project } from './types.ts';
+import { ARK_PROMPT_CHAR_LIMIT, referenceImageMime } from './ark.ts';
 
 async function sourceDataUrl(sourcePath: string): Promise<string> {
   const buffer = await readFile(sourcePath);
@@ -18,68 +19,62 @@ export async function responseError(response: Response, action: string): Promise
   throw new Error(`${action}失败（HTTP ${response.status}）${detail ? `：${detail}` : ''}`);
 }
 
-interface ArkImageItem {
-  b64_json?: string;
-  url?: string;
-  size?: string;
-  error?: { code?: string; message?: string };
-}
-interface ArkImageResponse {
-  data?: ArkImageItem[];
-  error?: { code?: string; message?: string };
-  usage?: { generated_images?: number; input_images?: number; output_tokens?: number; total_tokens?: number };
+export interface AiImageResult {
+  model: string;
+  size: string;
+  usage?: AssetUsage;
+  request: ImageRequestRecord;
 }
 
-export async function generateAiImage(sourcePath: string, outputPath: string, asset: Asset,
-  config: RuntimeConfig): Promise<void> {
-  if (!config.apiKey) throw new Error('AI 图片生成未配置，请设置 AI_API_KEY 与 AI_IMAGE_MODEL');
-  if (asset.prompt.length > ARK_PROMPT_CHAR_LIMIT) {
-    console.warn(`[ark] 提示词 ${asset.prompt.length} 字，超过 ${ARK_PROMPT_CHAR_LIMIT} 字建议上限，可能丢失细节`);
+function warnLongPrompt(prompt: string): void {
+  if (prompt.length > ARK_PROMPT_CHAR_LIMIT) {
+    console.warn('[ark] 提示词 ' + prompt.length + ' 字，超过 ' + ARK_PROMPT_CHAR_LIMIT + ' 字建议上限，可能丢失细节');
   }
-  const response = await fetch(`${config.baseUrl}/images/generations`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${config.apiKey}` },
-    body: JSON.stringify({
-      prompt: asset.prompt,
-      model: config.imageModel,
-      size: requestImageSize(asset.width, asset.height),
-      response_format: 'b64_json',
-      image: await sourceDataUrl(sourcePath),
-      ...arkRequestExtras(config.imageModel),
-    }),
-    signal: AbortSignal.timeout(config.requestTimeoutMs),
+}
+
+/** AI 自主：把当前 SKU 的参考图交给模型重画，结果明确标记为 AI 创意图。 */
+export async function generateAiCreativeImage(input: {
+  outputPath: string;
+  asset: Asset;
+  references: ImageReference[];
+  config: RuntimeConfig;
+}): Promise<AiImageResult> {
+  warnLongPrompt(input.asset.prompt);
+  const result = await requestImageGeneration({
+    prompt: input.asset.prompt,
+    width: input.asset.width,
+    height: input.asset.height,
+    purpose: 'creative',
+    references: input.references,
+    config: input.config,
   });
-  if (!response.ok) return responseError(response, 'AI 图片生成');
-  const payload = await response.json() as ArkImageResponse;
-  if (payload.error) {
-    throw new Error(`AI 图片接口返回错误：${payload.error.code ?? ''} ${payload.error.message ?? ''}`.trim());
-  }
-  const items = payload.data ?? [];
-  if (!items.length) throw new Error('AI 图片接口未返回图片数据');
-  if (items.length > 1) {
-    console.warn(`[ark] 接口返回 ${items.length} 张图，本应用按单图处理，只取第 1 张`);
-  }
-  const result = items[0];
-  if (result.error) {
-    throw new Error(`AI 图片生成失败：${result.error.code ?? ''} ${result.error.message ?? ''}`.trim());
-  }
-  if (payload.usage) {
-    console.info(`[ark] 用量 generated_images=${payload.usage.generated_images ?? '?'} output_tokens=${payload.usage.output_tokens ?? '?'}`);
-  }
-  let bytes: Buffer;
-  if (result.b64_json) {
-    bytes = Buffer.from(result.b64_json, 'base64');
-  } else if (result.url) {
-    // url 模式返回的链接 24 小时后失效，须立即下载；我们默认请求 b64_json，此处仅作兼容。
-    const download = await fetch(result.url, { signal: AbortSignal.timeout(config.requestTimeoutMs) });
-    if (!download.ok) return responseError(download, 'AI 图片下载');
-    bytes = Buffer.from(await download.arrayBuffer());
-  } else {
-    throw new Error('AI 图片接口未返回图片数据');
-  }
-  await sharp(bytes, { limitInputPixels: 80_000_000 }).rotate()
-    .resize(asset.width, asset.height, { fit: 'cover' })
-    .jpeg({ quality: 92, mozjpeg: true }).toFile(outputPath);
+  await sharp(result.bytes, { limitInputPixels: 80_000_000 }).rotate()
+    .resize(input.asset.width, input.asset.height, { fit: 'cover' })
+    .jpeg({ quality: 92, mozjpeg: true }).toFile(input.outputPath);
+  return { model: result.model, size: result.size, usage: result.usage, request: result.request };
+}
+
+/** 严格一致：只请求空背景，完全不发送商品像素；返回的字节写入独立背景文件。 */
+export async function generateAiBackgroundImage(input: {
+  backgroundPath: string;
+  asset: Asset;
+  prompt: string;
+  config: RuntimeConfig;
+}): Promise<AiImageResult> {
+  warnLongPrompt(input.prompt);
+  const result = await requestImageGeneration({
+    prompt: input.prompt,
+    width: input.asset.width,
+    height: input.asset.height,
+    purpose: 'empty-background',
+    references: [],
+    config: input.config,
+  });
+  await mkdir(path.dirname(input.backgroundPath), { recursive: true });
+  await sharp(result.bytes, { limitInputPixels: 80_000_000 }).rotate()
+    .resize(input.asset.width, input.asset.height, { fit: 'cover' })
+    .jpeg({ quality: 92, mozjpeg: true }).toFile(input.backgroundPath);
+  return { model: result.model, size: result.size, usage: result.usage, request: result.request };
 }
 
 function parseJsonContent(content: string): unknown {

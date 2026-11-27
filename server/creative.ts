@@ -8,6 +8,28 @@ import type {
   DesignDna, ListingCopy, PlanCapabilities, PlanOmission, PlanStoryboardItem, Project, Sku,
 } from './types.ts';
 
+export interface CreativePlanOptions {
+  request?: string;
+  automationMode?: AutomationMode;
+  consistencyMode?: ConsistencyMode;
+  /** 近期已应用方案；提供后会在本地候选中自动避重。 */
+  recentPlans?: CreativePlan[];
+  /** 重复度阈值，默认 0.82；分数达到阈值即视为重复。 */
+  duplicateThreshold?: number;
+}
+
+export interface PlanProjectOptions extends CreativePlanOptions {
+  useTextAi?: boolean;
+}
+
+interface LocalPlanCandidate {
+  seed: string;
+  quality: number;
+  dnaBaseOffset: number;
+  paletteVariant: number;
+  templateShift: number;
+}
+
 interface DnaBase {
   name: string;
   concept: string;
@@ -142,6 +164,8 @@ function buildLocalCopy(project: Project, dna: DesignDna): ListingCopy {
       { heading: '商品外观', body: '本组图片展示' + category + '的整体外观、局部细节与搭配场景，便于浏览和比较。' },
       { heading: '风格与搭配', body: '整体视觉以' + style + '为方向，画面中的搭配仅用于展示，不包含未在规格中列明的其他商品。' },
       { heading: '规格说明', body: '请在下单前确认颜色、尺寸、数量及包装清单；如页面信息与实物存在差异，以实际商品为准。' },
+      { heading: '使用场景', body: '可根据商品用途与个人喜好选择日常摆放、出行或搭配场景；图片中的道具与场景仅作展示参考，不包含在商品内。' },
+      { heading: '保养说明', body: '建议避免长时间暴晒、接触液体或与尖锐物品摩擦；清洁与存放前请先核对商品材质及随附护理说明，不确定时请咨询商家。' },
       { heading: '购买保障', body: '如遇商品信息或售后问题，请通过平台订单联系商家，具体服务范围以店铺公示和平台规则为准。' },
     ],
     keywords: [...new Set([category, brand, style, audience, color, '外观展示', '细节参考', '日常搭配'].filter(Boolean))].slice(0, 12),
@@ -152,14 +176,45 @@ function buildLocalCopy(project: Project, dna: DesignDna): ListingCopy {
   };
 }
 
-function buildDna(project: Project, seed: string, profile: CategoryProfile): DesignDna {
-  const base = DNA_BASES[parseInt(seed.slice(0, 8), 16) % DNA_BASES.length];
+function pixelPalette(project: Project, fallback: string[]): string[] {
+  const hero = project.skus.find((sku) => sku.id === project.heroSkuId);
+  const sourceIds = [hero?.coverImageId, ...(hero?.sourceImageIds ?? []),
+    ...project.sourceImages.map((image) => image.id)];
+  const colors: string[] = [];
+  for (const id of sourceIds) {
+    const analysis = id ? project.analysis?.[id] : undefined;
+    for (const color of analysis?.dominantColors ?? []) {
+      const normalized = color.toLowerCase();
+      if (/^#[0-9a-f]{6}$/.test(normalized) && !colors.includes(normalized)) colors.push(normalized);
+    }
+  }
+  // 像素主色按分析顺序真实进入设计 DNA；不足四色时才用类目规则补齐。
+  return [...colors, ...fallback.map((color) => color.toLowerCase())]
+    .filter((color, index, all) => /^#[0-9a-f]{6}$/.test(color) && all.indexOf(color) === index)
+    .slice(0, 4);
+}
+
+function varyPalette(palette: string[], variant: number): string[] {
+  const colors = palette.slice(0, 4);
+  if (variant <= 0 || colors.length < 2) return colors;
+  if (colors.length === 2) return [colors[1], colors[0]];
+  switch (variant % 4) {
+    case 1: return [colors[0], ...colors.slice(1).reverse()];
+    case 2: return [...colors.slice(1), colors[0]];
+    case 3: return [colors[0], colors[2], colors[1], ...colors.slice(3)];
+    default: return [...colors].reverse();
+  }
+}
+
+function buildDna(project: Project, seed: string, profile: CategoryProfile, candidate: LocalPlanCandidate): DesignDna {
+  const seedBase = parseInt(seed.slice(0, 8), 16) % DNA_BASES.length;
+  const base = DNA_BASES[(seedBase + candidate.dnaBaseOffset) % DNA_BASES.length];
   const request = clean(project.brief.request);
   const density = project.assetPlan.detail >= 8 ? '丰富' : base.density;
   return {
     name: base.name,
     concept: request ? base.concept + '；方向：' + truncateText(request, 18) : base.concept,
-    palette: profile.palette,
+    palette: varyPalette(pixelPalette(project, profile.palette), candidate.paletteVariant),
     lighting: base.lighting,
     scene: profile.scene,
     composition: base.composition,
@@ -175,18 +230,19 @@ function purposeFor(asset: Asset): string {
   return ROLE_PURPOSE[asset.role] ?? asset.kind + '素材：' + asset.role;
 }
 
-function templateFor(asset: Asset, detailOffset: number): 'clean' | 'editorial' | 'poster' {
+function templateFor(asset: Asset, detailOffset: number, templateShift = 0): 'clean' | 'editorial' | 'poster' {
   const base = ROLE_TEMPLATE[asset.role] ?? (asset.kind === 'main' ? 'clean' : asset.kind === 'detail' ? 'editorial' : 'clean');
-  if (asset.kind !== 'detail' || detailOffset === 0) return base;
+  if (asset.kind === 'main' && asset.role.includes('白底')) return 'clean';
+  if (asset.kind !== 'detail' && templateShift === 0) return base;
   const order: Array<'clean' | 'editorial' | 'poster'> = ['clean', 'editorial', 'poster'];
-  return order[(order.indexOf(base) + detailOffset) % order.length];
+  return order[(order.indexOf(base) + detailOffset + templateShift) % order.length];
 }
 
 function headlineFor(project: Project, asset: Asset, copy: ListingCopy, dna: DesignDna, sku?: Sku): string {
   if (asset.kind === 'sku' && sku) return truncateText(sku.name || '款式展示', 60);
+  if (asset.kind === 'main' && asset.role.includes('白底')) return '';
   const points = copy.sellingPoints;
   if (asset.kind === 'main') {
-    if (asset.role === '白底主图') return truncateText(displayName(project.name), 60);
     if (asset.role === '场景主图') return truncateText(dna.copyAngle, 60);
     if (asset.role === '卖点主图') return truncateText(points[0]?.title ?? dna.copyAngle, 60);
     if (asset.role === '细节主图') return truncateText(points[1]?.title ?? '细节展示', 60);
@@ -208,6 +264,7 @@ function headlineFor(project: Project, asset: Asset, copy: ListingCopy, dna: Des
 }
 
 function sublineFor(project: Project, asset: Asset, dna: DesignDna, copy: ListingCopy, sku?: Sku): string {
+  if (asset.kind === 'main' && asset.role.includes('白底')) return '';
   if (asset.kind === 'sku' && sku) {
     const facts = [confirmedFacts(sku, 'color'), confirmedFacts(sku, 'size')].filter(Boolean).join(' · ');
     return truncateText(facts || '颜色与规格以下单选项为准', 80);
@@ -245,7 +302,7 @@ function recommendHero(project: Project): { heroSkuId: string; heroReason: strin
   return { heroSkuId: best.id, heroReason: '按来源图数量推荐：' + best.name + ' 的素材最完整，可在 SKU 设置中调整' };
 }
 
-function buildStoryboard(project: Project, dna: DesignDna, copy: ListingCopy, seed: string): PlanStoryboardItem[] {
+function buildStoryboard(project: Project, dna: DesignDna, copy: ListingCopy, seed: string, templateShift = 0): PlanStoryboardItem[] {
   const detailOffset = parseInt(seed.slice(8, 12), 16) % 3;
   return project.assets.map((asset) => {
     const sku = asset.skuIds?.length ? project.skus.find((item) => item.id === asset.skuIds[0]) : undefined;
@@ -255,7 +312,7 @@ function buildStoryboard(project: Project, dna: DesignDna, copy: ListingCopy, se
       role: asset.role,
       skuId: asset.kind === 'sku' ? sku?.id : undefined,
       purpose: purposeFor(asset),
-      templateId: templateFor(asset, detailOffset),
+      templateId: templateFor(asset, detailOffset, templateShift),
       headline: headlineFor(project, asset, copy, dna, sku),
       subline: sublineFor(project, asset, dna, copy, sku),
       prompt: asset.prompt,
@@ -268,48 +325,163 @@ export function capabilitiesOf(config: RuntimeConfig): PlanCapabilities {
 }
 
 /**
- * 本地创意方案：完全不读取图片像素，也不调用任何模型。
+ * 本地创意方案：消费项目中已保存的像素分析，不直接读取图片，也不调用任何模型。
  * 依据类目、风格、SKU 名称和已确认事实生成，未确认字段只进入 omissions。
  */
-export function buildLocalPlan(project: Project, config: RuntimeConfig, options: {
-  request?: string;
-  automationMode?: AutomationMode;
-  consistencyMode?: ConsistencyMode;
-} = {}): CreativePlan {
+export function buildLocalPlan(project: Project, config: RuntimeConfig, options: CreativePlanOptions = {}): CreativePlan {
+  const request = clean(options.request ?? project.brief.request);
+  const baseSeed = hash([project.brief.category, project.brief.style, project.brief.audience, request,
+    project.skus.map((sku) => sku.name).join(','), project.sourceImages.length].join('|')).slice(0, 16);
+  const recentPlans = options.recentPlans ?? [];
+  if (recentPlans.length === 0) {
+    return buildLocalPlanCandidate(project, config, options, {
+      seed: baseSeed, quality: 100, dnaBaseOffset: 0, paletteVariant: 0, templateShift: 0,
+    });
+  }
+
+  const requestedThreshold = options.duplicateThreshold ?? 0.82;
+  const threshold = Number.isFinite(requestedThreshold) ? requestedThreshold : 0.82;
+  const baseDetailOffset = parseInt(baseSeed.slice(8, 12), 16) % 3;
+  const candidates: LocalPlanCandidate[] = Array.from({ length: 6 }, (_, index) => {
+    const seed = index === 0 ? baseSeed : hash([baseSeed, 'recent-creative', index].join('|')).slice(0, 16);
+    const detailOffset = parseInt(seed.slice(8, 12), 16) % 3;
+    return {
+      seed,
+      quality: 100 - index * 2,
+      dnaBaseOffset: index,
+      paletteVariant: index,
+      templateShift: index === 0 ? 0 : (index + baseDetailOffset - detailOffset + 6) % 3,
+    };
+  });
+  const evaluated = candidates.map((candidate, index) => {
+    const plan = buildLocalPlanCandidate(project, config, options, candidate);
+    const duplication = detectRecentCreativeDuplicate(plan, recentPlans, threshold);
+    return { candidate, index, plan, duplication };
+  });
+  const acceptable = evaluated.filter((item) => !item.duplication.duplicate)
+    .sort((a, b) => b.candidate.quality - a.candidate.quality
+      || a.duplication.score - b.duplication.score
+      || a.index - b.index);
+  if (acceptable.length) return acceptable[0].plan;
+
+  const selected = evaluated.sort((a, b) => a.duplication.score - b.duplication.score
+    || b.candidate.quality - a.candidate.quality
+    || a.index - b.index)[0];
+  const limit = Math.max(0, Math.min(1, threshold));
+  selected.plan.warnings.push('近期创意避重：未找到重复度低于 ' + Math.round(limit * 100)
+    + '% 的本地候选（最近似 ' + Math.round(selected.duplication.score * 100)
+    + '%），已保留重复度最低方案，请人工调整后使用');
+  return selected.plan;
+}
+
+function buildLocalPlanCandidate(project: Project, config: RuntimeConfig, options: CreativePlanOptions,
+  candidate: LocalPlanCandidate): CreativePlan {
   const request = clean(options.request ?? project.brief.request);
   const effectiveBrief: Brief = { ...project.brief, request };
   const scoped: Project = { ...project, brief: effectiveBrief };
-  const seed = hash([project.brief.category, project.brief.style, project.brief.audience, request,
-    project.skus.map((sku) => sku.name).join(','), project.sourceImages.length].join('|')).slice(0, 16);
+  const seed = candidate.seed;
   const profile = categoryProfile(project.brief.category);
-  const dna = buildDna(scoped, seed, profile);
+  const dna = buildDna(scoped, seed, profile, candidate);
   const copy = buildLocalCopy(scoped, dna);
   const hero = recommendHero(project);
   const automationMode = options.automationMode ?? project.automationMode;
   const consistencyMode = options.consistencyMode ?? project.consistencyMode;
   const capabilities = capabilitiesOf(config);
+  const analyzedSourceIds = project.sourceImages.filter((image) => project.analysis?.[image.id]).map((image) => image.id);
   const warnings: string[] = [];
-  if (!capabilities.visionAi) warnings.push('未配置视觉模型：方案按类目与文字资料生成，未分析图片内容');
-  else warnings.push('视觉模型已配置，但本版本仍以文字方案为准，未读取图片像素');
+  if (analyzedSourceIds.length) {
+    warnings.push('已读取 ' + analyzedSourceIds.length + ' 张来源图的像素主色并用于设计 DNA；其余方向仍由本地规则生成');
+  } else if (!capabilities.visionAi) {
+    warnings.push('未配置视觉模型且暂无像素分析：方案按类目与文字资料生成，使用本地类目色板');
+  } else {
+    warnings.push('视觉模型已配置但暂无像素分析：方案按类目与文字资料生成，使用本地类目色板');
+  }
+  if (analyzedSourceIds.length && analyzedSourceIds.length < project.sourceImages.length) {
+    warnings.push('像素分析仅覆盖部分来源图，未分析图片不参与主色提取');
+  }
   if (!capabilities.textAi) warnings.push('文字 AI 未配置：当前使用本地规则方案，可直接编辑后使用');
+  const analysisNote = analyzedSourceIds.length
+    ? '已读取 ' + analyzedSourceIds.length + ' 张来源图的像素主色并用于设计 DNA；场景、排版与未确认字段仍按本地保守规则处理。'
+    : '暂无图片像素分析，当前使用类目色板与文字资料生成设计 DNA；材质、尺寸、价格等未确认信息已从文案中省略。';
   return {
     version: 1,
     createdAt: new Date().toISOString(),
     source: 'local',
     seed,
-    analysisNote: '按类目、风格、SKU 名称与已确认事实生成；未读取图片像素，材质/尺寸/价格等未确认信息已从文案中省略。',
+    analysisNote,
     automationMode,
     consistencyMode,
     designDna: dna,
     heroSkuId: hero.heroSkuId,
     heroReason: hero.heroReason,
     assetPlan: { ...project.assetPlan },
-    storyboard: buildStoryboard(scoped, dna, copy, seed),
+    storyboard: buildStoryboard(scoped, dna, copy, seed, candidate.templateShift),
     copy,
     omissions: buildOmissions(project),
     warnings,
     capabilities,
   };
+}
+
+export interface CreativeFingerprint {
+  id?: string;
+  designDna: { palette: string[] };
+  storyboard: Array<{ role: string; templateId: string; headline: string }>;
+}
+
+export interface CreativeDuplicationResult {
+  duplicate: boolean;
+  score: number;
+  threshold: number;
+  recentId?: string;
+  reasons: string[];
+}
+
+function headlineKey(value: string): string {
+  return value.toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '');
+}
+
+/**
+ * 纯函数重复创意检测：调色板 35% + 角色集合 25% + 模板 20% + 标题 20%。
+ * 角色是模板/标题比较的前提，避免不同素材仅因模板相同被误判。
+ */
+export function detectRecentCreativeDuplicate(current: CreativeFingerprint,
+  recent: CreativeFingerprint[], threshold = 0.82): CreativeDuplicationResult {
+  const limit = Math.max(0, Math.min(1, threshold));
+  let best: CreativeDuplicationResult = { duplicate: false, score: 0, threshold: limit, reasons: ['没有可比较的历史创意'] };
+  for (const item of recent) {
+    const currentPalette = current.designDna.palette.map((color) => color.toLowerCase());
+    const recentPalette = item.designDna.palette.map((color) => color.toLowerCase());
+    const paletteScore = currentPalette.length && recentPalette.length
+      ? currentPalette.slice(0, 4).reduce((sum, color, index) => sum + (recentPalette[index] === color ? 1 : 0), 0) / Math.max(4, Math.min(currentPalette.length, recentPalette.length))
+      : 0;
+    const currentRoles = new Set(current.storyboard.map((entry) => entry.role));
+    const recentRoles = new Set(item.storyboard.map((entry) => entry.role));
+    const commonRoles = [...currentRoles].filter((role) => recentRoles.has(role));
+    const unionSize = new Set([...currentRoles, ...recentRoles]).size;
+    const roleScore = unionSize ? commonRoles.length / unionSize : 0;
+    const paired = commonRoles.map((role) => ({
+      current: current.storyboard.find((entry) => entry.role === role)!,
+      recent: item.storyboard.find((entry) => entry.role === role)!,
+    }));
+    const templateScore = paired.length ? paired.filter((pair) => pair.current.templateId === pair.recent.templateId).length / paired.length : 0;
+    const headlineScore = paired.length ? paired.filter((pair) => headlineKey(pair.current.headline) === headlineKey(pair.recent.headline)).length / paired.length : 0;
+    const score = paletteScore * 0.35 + roleScore * 0.25 + templateScore * 0.20 + headlineScore * 0.20;
+    const result: CreativeDuplicationResult = {
+      duplicate: score >= limit && commonRoles.length > 0,
+      score: Math.round(score * 1000) / 1000,
+      threshold: limit,
+      recentId: item.id,
+      reasons: [
+        '调色板 ' + Math.round(paletteScore * 100) + '%（权重 35%）',
+        '角色集合 ' + Math.round(roleScore * 100) + '%（权重 25%）',
+        '模板 ' + Math.round(templateScore * 100) + '%（权重 20%）',
+        '标题 ' + Math.round(headlineScore * 100) + '%（权重 20%）',
+      ],
+    };
+    if (score > best.score) best = result;
+  }
+  return best;
 }
 
 function stripCodeFence(text: string): string {
@@ -392,12 +564,7 @@ export async function refinePlanWithTextAi(project: Project, plan: CreativePlan,
   }
 }
 
-export async function planProject(project: Project, config: RuntimeConfig, options: {
-  request?: string;
-  useTextAi?: boolean;
-  automationMode?: AutomationMode;
-  consistencyMode?: ConsistencyMode;
-} = {}): Promise<CreativePlan> {
+export async function planProject(project: Project, config: RuntimeConfig, options: PlanProjectOptions = {}): Promise<CreativePlan> {
   const local = buildLocalPlan(project, config, options);
   if (!options.useTextAi) return local;
   return refinePlanWithTextAi(project, local, config);
@@ -405,26 +572,37 @@ export async function planProject(project: Project, config: RuntimeConfig, optio
 
 /** 应用方案：写文案、主推款与每个未锁定素材的模板/文字；锁定素材保持原样。 */
 export function applyPlan(project: Project, plan: CreativePlan): void {
-  const autoRename = !project.brief.category && project.name === '未命名商品';
+  const locked = project.lockedFields ?? [];
+  const autoRename = !project.brief.category && project.name === '未命名商品' && !locked.includes('name');
   if (autoRename) project.name = '商品 · ' + plan.designDna.name;
-  const appliedPlan: CreativePlan = autoRename
+  const renamedPlan: CreativePlan = autoRename
     ? { ...plan, storyboard: plan.storyboard.map((item) => item.headline === '未命名商品' ? { ...item, headline: project.name } : item) }
     : plan;
+  const copyLocked = locked.includes('copy');
+  const appliedPlan: CreativePlan = copyLocked
+    ? { ...renamedPlan, warnings: [...renamedPlan.warnings, '文案字段已锁定：已应用排版与主推款，但保留现有文案'] }
+    : renamedPlan;
   project.creativePlan = { ...appliedPlan, appliedAt: new Date().toISOString() };
-  project.copy = appliedPlan.copy;
-  project.automationMode = appliedPlan.automationMode;
-  project.consistencyMode = appliedPlan.consistencyMode;
+  if (!copyLocked) project.copy = appliedPlan.copy;
+  if (!locked.includes('brief')) {
+    project.automationMode = appliedPlan.automationMode;
+    project.consistencyMode = appliedPlan.consistencyMode;
+  }
   if (appliedPlan.heroSkuId && project.skus.some((sku) => sku.id === appliedPlan.heroSkuId)) project.heroSkuId = appliedPlan.heroSkuId;
-  project.assetPlan = { ...appliedPlan.assetPlan };
+  if (!locked.includes('storyboard')) project.assetPlan = { ...appliedPlan.assetPlan };
   const now = new Date().toISOString();
   for (const item of appliedPlan.storyboard) {
     const asset = project.assets.find((entry) => entry.id === item.assetId);
     if (!asset || asset.locked) continue;
+    if (locked.some((field) => ['layout', 'copy', 'title', 'subline', 'font', 'palette', 'layers'].includes(field))) continue;
     asset.layout = normalizeLayout({
       ...asset.layout,
       templateId: item.templateId,
       headline: item.headline,
       subline: item.subline,
+      ...(asset.kind === 'main' && asset.role.includes('白底')
+        ? { showText: false, showFooter: false, headline: '', subline: '' }
+        : {}),
     }, item.templateId, item.headline, item.subline);
     asset.layout.updatedAt = now;
   }
@@ -432,4 +610,20 @@ export function applyPlan(project: Project, plan: CreativePlan): void {
 
 export function planTemplateLabel(templateId: 'clean' | 'editorial' | 'poster'): string {
   return templateId === 'clean' ? '净白主图' : templateId === 'editorial' ? '杂志分栏' : '氛围海报';
+}
+
+export type RecentCreativePlanProject = Pick<Project, 'id' | 'creativePlan' | 'updatedAt'>;
+
+/** 读取近期已应用方案，供路由在重新规划时传入；不修改项目或方案。 */
+export function recentCreativePlans(projects: readonly RecentCreativePlanProject[], excludeId?: string, limit = 10): CreativePlan[] {
+  const safeLimit = Number.isFinite(limit) ? Math.max(0, Math.floor(limit)) : 10;
+  return projects
+    .filter((project) => project.id !== excludeId && Boolean(project.creativePlan?.appliedAt))
+    .map((project) => ({
+      plan: project.creativePlan!,
+      at: Date.parse(project.creativePlan!.appliedAt!) || 0,
+    }))
+    .sort((a, b) => b.at - a.at)
+    .slice(0, safeLimit)
+    .map((item) => item.plan);
 }

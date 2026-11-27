@@ -17,6 +17,7 @@ const config: RuntimeConfig = {
   aiConfigured: false,
   textConfigured: false,
   visionConfigured: false,
+  imageBudget: 60,
   requestTimeoutMs: 100,
 };
 
@@ -71,6 +72,31 @@ function toInput(sku: Sku) {
     ...(sku.stock !== undefined ? { stock: sku.stock } : {}),
     ...(sku.code ? { code: sku.code } : {}),
   };
+}
+
+async function prepareAndConfirm(request: (p: string, i?: RequestInit) => Promise<Response>, projectId: string) {
+  const prepared = await request(`/api/projects/${projectId}/prepare`, { method: 'POST' });
+  const preparedText = await prepared.text();
+  assert.equal(prepared.status, 200, preparedText);
+  const result = JSON.parse(preparedText) as { project: Project; masks: Array<{ skuId: string; status: string }> };
+  for (const mask of result.masks) {
+    if (mask.status === 'confirmed') continue;
+    const auto = await request(`/api/projects/${projectId}/skus/${mask.skuId}/mask/auto`, { method: 'POST' });
+    const autoText = await auto.text();
+    assert.equal(auto.status, 200, autoText);
+    const payload = JSON.parse(autoText) as { width: number; height: number };
+    const keepWidth = Math.max(8, Math.round(payload.width * 0.5));
+    const keepHeight = Math.max(8, Math.round(payload.height * 0.5));
+    const keep = await sharp({ create: { width: keepWidth, height: keepHeight, channels: 3, background: '#ffffff' } }).png().toBuffer();
+    const png = await sharp({ create: { width: payload.width, height: payload.height, channels: 3, background: '#000000' } })
+      .composite([{ input: keep, left: Math.floor((payload.width - keepWidth) / 2), top: Math.floor((payload.height - keepHeight) / 2) }])
+      .png().toBuffer();
+    const saved = await request(`/api/projects/${projectId}/skus/${mask.skuId}/mask`, { method: 'PUT', headers: { 'Content-Type': 'image/png' }, body: new Uint8Array(png) });
+    assert.equal(saved.status, 200, await saved.text());
+    const confirmed = await request(`/api/projects/${projectId}/skus/${mask.skuId}/mask/confirm`, { method: 'POST' });
+    assert.equal(confirmed.status, 200, await confirmed.text());
+  }
+  return result;
 }
 
 async function waitIdle(request: (p: string, i?: RequestInit) => Promise<Response>, projectId: string): Promise<Project> {
@@ -142,6 +168,7 @@ test('本地重排只重新合成且锁定素材拒绝覆盖，换封面会让�
   assert.equal(sku.sourceImageIds.length, 2);
   assert.equal(sku.coverImageId, sku.sourceImageIds[0]);
 
+  await prepareAndConfirm(request, project.id);
   const generated = await request(`/api/projects/${project.id}/generate`, { method: 'POST' });
   assert.equal(generated.status, 202);
   let current = await waitIdle(request, project.id);
@@ -219,6 +246,66 @@ test('本地重排只重新合成且锁定素材拒绝覆盖，换封面会让�
   assert.equal(staleLayer.status, 404);
 });
 
+test('准备流程补齐全量分析并自动确认安全蒙版，严格生成在确认前阻断', { timeout: 60_000 }, async (t) => {
+  const { request } = await startServer(t);
+  const project = await projectWithSkus(request, [await squareOnWhite()], { main: 1, detail: 0, skuPerSku: 1 });
+  const sku = project.skus[0];
+
+  const blockedAll = await request(`/api/projects/${project.id}/generate`, { method: 'POST' });
+  assert.equal(blockedAll.status, 409);
+  assert.match((await blockedAll.json() as { error: string }).error, /先确认商品层/);
+  const blockedAsset = await request(`/api/projects/${project.id}/assets/${project.assets[0].id}/regenerate`, { method: 'POST' });
+  assert.equal(blockedAsset.status, 409);
+  assert.match((await blockedAsset.json() as { error: string }).error, /先确认商品层/);
+
+  const prepared = await request(`/api/projects/${project.id}/prepare`, { method: 'POST' });
+  const preparedText = await prepared.text();
+  assert.equal(prepared.status, 200, preparedText);
+  const first = JSON.parse(preparedText) as { project: Project; masks: Array<{ status: string; coverage: number; kind: string; productLayerHash: string }> };
+  assert.deepEqual(Object.keys(first.project.analysis ?? {}), [project.sourceImages[0].id]);
+  assert.equal(first.masks.length, 1);
+  assert.equal(first.masks[0].status, 'confirmed');
+  assert.equal(first.masks[0].kind, 'white-background');
+  assert.ok(first.masks[0].coverage >= 0.002 && first.masks[0].coverage <= 0.98);
+  assert.equal(first.masks[0].productLayerHash.length, 64);
+  assert.equal(first.project.skus[0].maskSource, 'auto');
+
+  const before = first.project.skus[0];
+  const again = await request(`/api/projects/${project.id}/prepare`, { method: 'POST' });
+  const againText = await again.text();
+  assert.equal(again.status, 200, againText);
+  const second = (JSON.parse(againText) as { project: Project }).project;
+  assert.equal(second.skus[0].productLayerHash, before.productLayerHash);
+  assert.equal(second.skus[0].maskUpdatedAt, before.maskUpdatedAt);
+
+  const generated = await request(`/api/projects/${project.id}/generate`, { method: 'POST' });
+  assert.equal(generated.status, 202, await generated.text());
+  const completed = await waitIdle(request, project.id);
+  assert.equal(completed.status, 'completed', completed.error);
+});
+
+test('不安全自动蒙版只落待复核且不能严格生成，人工确认后放行', { timeout: 60_000 }, async (t) => {
+  const { request } = await startServer(t);
+  const red = await sharp({ create: { width: 320, height: 320, channels: 3, background: '#b65b50' } }).png().toBuffer();
+  const nearlySolid = await sharp(red).extend({ top: 1, bottom: 1, left: 1, right: 1, background: '#ffffff' }).png().toBuffer();
+  const project = await projectWithSkus(request, [nearlySolid], { main: 1, detail: 0, skuPerSku: 0 });
+  const prepared = await request(`/api/projects/${project.id}/prepare`, { method: 'POST' });
+  const preparedText = await prepared.text();
+  assert.equal(prepared.status, 200, preparedText);
+  const result = JSON.parse(preparedText) as { project: Project; masks: Array<{ status: string; coverage: number; reason: string }> };
+  assert.equal(result.masks[0].status, 'needs-review');
+  assert.ok(result.masks[0].coverage > 0.98);
+  assert.match(result.masks[0].reason, /覆盖率/);
+  assert.equal(result.project.skus[0].productLayerPath, undefined);
+  const blocked = await request(`/api/projects/${project.id}/generate`, { method: 'POST' });
+  assert.equal(blocked.status, 409);
+
+  await prepareAndConfirm(request, project.id);
+  const generated = await request(`/api/projects/${project.id}/generate`, { method: 'POST' });
+  assert.equal(generated.status, 202, await generated.text());
+  assert.equal((await waitIdle(request, project.id)).status, 'completed');
+});
+
 test('三个 SKU 可离线生成主图、详情与各自 SKU 图', { timeout: 90_000 }, async (t) => {
   const { request } = await startServer(t);
   const colors = ['#b65b50', '#3c6f8f', '#4f7d3a'];
@@ -241,6 +328,7 @@ test('三个 SKU 可离线生成主图、详情与各自 SKU 图', { timeout: 90
   const structured = JSON.parse(patchedText) as Project;
   assert.equal(structured.skus.length, 3);
 
+  await prepareAndConfirm(request, project.id);
   const generated = await request(`/api/projects/${project.id}/generate`, { method: 'POST' });
   assert.equal(generated.status, 202);
   const current = await waitIdle(request, project.id);

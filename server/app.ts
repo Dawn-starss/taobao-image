@@ -8,12 +8,21 @@ import { readFileSync, writeFileSync, existsSync as fsExistsSync } from 'node:fs
 import { getRuntimeConfig, type RuntimeConfig } from './config.ts';
 import { AiNotConfiguredError, BadRequestError, ConflictError } from './errors.ts';
 import { GenerationService } from './generation.ts';
-import { assetPatchSchema, assetPlanSchema, automationModeSchema, consistencyModeSchema, createBriefSchema, firstValidationMessage, freeformRequestSchema, generationModeSchema, layoutOverrideSchema, patchProjectSchema, planApplySchema, planRequestSchema, regenerateAssetSchema } from './schemas.ts';
-import { applyPlan, planProject } from './creative.ts';
+import { assetPatchSchema, assetPlanSchema, automationModeSchema, compositeCreateSchema, compositePatchSchema, consistencyModeSchema, createBriefSchema, firstValidationMessage, freeformRequestSchema, generationModeSchema, layoutOverrideSchema, localSegmentationSchema, patchProjectSchema, planApplySchema, planRequestSchema, promptGroupSaveSchema, regenerateAssetSchema, reviewRequestSchema, storyboardCreateSchema } from './schemas.ts';
+import { applyPlan, planProject, recentCreativePlans } from './creative.ts';
 import { autoSkuMask, confirmSkuMask, maskFile, productLayerFile, saveSkuMask } from './masks.ts';
-import { applyProjectStructure } from './project.ts';
+import { customBackgroundFile, removeCustomBackground, saveCustomBackground } from './backgrounds.ts';
+import { createComposite, removeComposite, updateComposite } from './composite.ts';
+import { buildRiskReport, buildUsageRecord } from './delivery.ts';
+import { applyProjectStructure, resolveSkuSource } from './project.ts';
+import { addStoryboard, recordHistory, removeStoryboard, restoreHistory } from './editing.ts';
+import { analyzeProductPixels } from './analysis.ts'
+import { segmentProductLocally } from './segmentation.ts';
+import { prepareProject } from './preparation.ts';
+import { reviewProject } from './review.ts';
+import { listPromptGroups, updatePromptGroup } from './promptGroups.ts';
 import { NotFoundError, ProjectStore } from './store.ts';
-import type { Project } from './types.ts';
+import type { Project, SkuMaskKind, SkuMaskSource } from './types.ts';
 import { ARK_INPUT_MIMES, ARK_PROMPT_CHAR_LIMIT, ASPECT_RATIOS, modelCapabilities } from './ark.ts';
 import { FREEFORM_INPUT_LIMITS, generateFreeform, listFreeformHistory, removeFreeform } from './freeform.ts';
 
@@ -65,6 +74,10 @@ function parseAssetPlan(raw: unknown) {
     if (error instanceof ZodError) throw error;
     throw new BadRequestError('assetPlan 字段不是有效的 JSON 字符串');
   }
+}
+
+function assertNotGenerating(project: Project): void {
+  if (project.status === 'generating') throw new ConflictError('项目正在生成，请完成后再编辑');
 }
 
 function copyAsText(project: Project): string {
@@ -122,6 +135,7 @@ export function createApp(options: AppOptions = {}) {
       aiConfigured: current.aiConfigured,
       textConfigured: current.textConfigured,
       visionConfigured: current.visionConfigured,
+      imageBudget: current.imageBudget,
       mode: current.aiConfigured ? 'ai' : 'offline',
     });
   });
@@ -155,17 +169,25 @@ export function createApp(options: AppOptions = {}) {
 
   app.patch('/api/projects/:id', async (req, res) => {
     const patch = patchProjectSchema.parse(req.body);
-    const changesStructure = patch.skus !== undefined || patch.heroSkuId !== undefined || patch.assetPlan !== undefined;
+    const changesStructure = patch.skus !== undefined || patch.heroSkuId !== undefined
+      || patch.assetPlan !== undefined || patch.sizes !== undefined || patch.customStoryboards !== undefined;
     if (changesStructure) {
       const current = await store.get(req.params.id);
-      if (current.status === 'generating') throw new ConflictError('项目正在生成，不能调整 SKU 或素材数量');
+      if (current.status === 'generating') throw new ConflictError('项目正在生成，不能调整 SKU、分镜或素材数量');
     }
     res.json(await store.update(req.params.id, (project) => {
+      const editedFields = ['name', 'brief', 'copy', 'skus', 'heroSkuId', 'assetPlan', 'sizes', 'customStoryboards']
+        .filter((field) => patch[field as keyof typeof patch] !== undefined)
+      if (editedFields.length) recordHistory(project, 'update-project', '更新字段：' + editedFields.join('、'))
       if (patch.name !== undefined) project.name = patch.name;
       if (patch.brief !== undefined) project.brief = patch.brief;
       if (patch.copy !== undefined) project.copy = patch.copy;
       if (patch.automationMode !== undefined) project.automationMode = patch.automationMode;
+      if (patch.lockedFields !== undefined) project.lockedFields = [...new Set(patch.lockedFields)];
       if (patch.consistencyMode !== undefined) {
+        if (patch.consistencyMode === 'ai-creative' && project.generationMode === 'offline') {
+          throw new BadRequestError('当前项目使用离线合成，不能切到「AI 自主」；请新建项目时选择智能选择或 AI 图像生成。');
+        }
         if (patch.consistencyMode === 'ai-creative' && !config().aiConfigured) {
           throw new BadRequestError('AI 自主模式需要先配置图像生成模型；否则请选择严格一致或离线合成，不能静默降级。');
         }
@@ -175,7 +197,52 @@ export function createApp(options: AppOptions = {}) {
         skus: patch.skus,
         heroSkuId: patch.heroSkuId,
         assetPlan: patch.assetPlan,
+        sizes: patch.sizes,
+        customStoryboards: patch.customStoryboards,
       });
+    }));
+  });
+
+  app.post('/api/projects/:id/prepare', async (req, res) => {
+    res.json(await prepareProject(store, req.params.id));
+  });
+
+  app.post('/api/projects/:id/analysis', async (req, res) => {
+    const project = await store.get(req.params.id);
+    assertNotGenerating(project);
+    const analysis: NonNullable<Project['analysis']> = {};
+    for (const source of project.sourceImages) {
+      analysis[source.id] = await analyzeProductPixels(source, store.sourcePath(project, source));
+    }
+    res.json(await store.update(req.params.id, (latest) => {
+      assertNotGenerating(latest);
+      latest.analysis = analysis;
+      return latest;
+    }));
+  });
+
+  app.post('/api/projects/:id/storyboards', async (req, res) => {
+    const body = storyboardCreateSchema.parse(req.body ?? {});
+    res.status(201).json(await store.update(req.params.id, (project) => {
+      assertNotGenerating(project);
+      addStoryboard(project, body);
+      return project;
+    }));
+  });
+
+  app.delete('/api/projects/:id/storyboards/:storyboardId', async (req, res) => {
+    res.json(await store.update(req.params.id, (project) => {
+      assertNotGenerating(project);
+      removeStoryboard(project, req.params.storyboardId);
+      return project;
+    }));
+  });
+
+  app.post('/api/projects/:id/history/:historyId/restore', async (req, res) => {
+    res.json(await store.update(req.params.id, (project) => {
+      assertNotGenerating(project);
+      restoreHistory(project, req.params.historyId);
+      return project;
     }));
   });
 
@@ -203,7 +270,8 @@ export function createApp(options: AppOptions = {}) {
     const body = planRequestSchema.parse(req.body ?? {});
     const project = await store.get(req.params.id);
     if (project.status === 'generating') throw new ConflictError('项目正在生成，请稍后再生成创意方案');
-    const plan = await planProject(project, config(), { request: body.request, useTextAi: body.useTextAi });
+    const recentPlans = recentCreativePlans(await store.list(), project.id, 10);
+    const plan = await planProject(project, config(), { request: body.request, useTextAi: body.useTextAi, recentPlans });
     res.json(await store.update(req.params.id, (latest) => {
       latest.creativePlan = plan;
       if (body.request !== undefined) latest.brief.request = body.request;
@@ -216,7 +284,33 @@ export function createApp(options: AppOptions = {}) {
     if (project.status === 'generating') throw new ConflictError('项目正在生成，请稍后再应用创意方案');
     if (!project.creativePlan) throw new BadRequestError('尚未生成创意方案，请先生成方案');
     const plan = project.creativePlan;
-    res.json(await store.update(req.params.id, (latest) => applyPlan(latest, plan)));
+    res.json(await store.update(req.params.id, (latest) => {
+      recordHistory(latest, 'apply-creative-plan', '应用创意方案');
+      applyPlan(latest, plan);
+      return latest;
+    }));
+  });
+
+  // 提示词按主图/详情/SKU 分组保存，只改提示词，不触发图片生成。
+  app.get('/api/projects/:id/prompt-groups', async (req, res) => {
+    res.json(listPromptGroups(await store.get(req.params.id)));
+  });
+
+  app.patch('/api/projects/:id/prompt-groups/:groupId', async (req, res) => {
+    const body = promptGroupSaveSchema.parse(req.body ?? {});
+    const project = await store.get(req.params.id);
+    if (project.status === 'generating') throw new ConflictError('项目正在生成，请稍后再修改提示词');
+    res.json(await store.update(req.params.id, (latest) => {
+      recordHistory(latest, 'update-prompt-group', '修改提示词组');
+      updatePromptGroup(latest, req.params.groupId, body.prompts);
+      return latest;
+    }));
+  });
+
+  // 阶段五：视觉审稿。未配置视觉模型时退回本地结构检查，不会伪造“通过”。
+  app.post('/api/projects/:id/review', async (req, res) => {
+    const body = reviewRequestSchema.parse(req.body ?? {});
+    res.json(await reviewProject(store, config(), req.params.id, { assetIds: body.assetIds, auto: body.auto }));
   });
 
   // 阶段二：SKU 蒙版与不可变商品层。蒙版为 PNG（白=保留，黑=透明），不走 JSON。
@@ -224,10 +318,37 @@ export function createApp(options: AppOptions = {}) {
     res.json(await autoSkuMask(store, req.params.id, req.params.skuId));
   });
 
+  // 可选高级本地分割：只调用本机已安装的 rembg/BiRefNet/SAM，绝不联网下载权重。
+  app.post('/api/projects/:id/skus/:skuId/mask/local-segment', async (req, res) => {
+    const body = localSegmentationSchema.parse(req.body ?? {});
+    const project = await store.get(req.params.id);
+    const sku = project.skus.find(item => item.id === req.params.skuId);
+    if (!sku) throw new NotFoundError('SKU 不存在');
+    if (project.status === 'generating') throw new ConflictError('项目正在生成，请稍后再编辑蒙版');
+    const source = resolveSkuSource(project, sku);
+    const maskDiskPath = store.maskDiskPath(project.id, sku.id);
+    const existingMaskPath = body.mergeExisting && sku.maskPath && fsExistsSync(maskDiskPath) ? maskDiskPath : undefined;
+    res.json(await segmentProductLocally(store.sourcePath(project, source), {
+      method: body.method,
+      points: body.points,
+      box: body.box,
+      mergeExisting: body.mergeExisting,
+      existingMaskPath,
+    }));
+  });
+
   app.put('/api/projects/:id/skus/:skuId/mask', express.raw({ type: 'image/png', limit: '25mb' }), async (req, res) => {
     const body = req.body;
     if (!Buffer.isBuffer(body) || body.length === 0) throw new BadRequestError('请上传 PNG 格式的蒙版');
-    res.json(await saveSkuMask(store, req.params.id, req.params.skuId, body));
+    const allowedKinds: SkuMaskKind[] = ['alpha', 'white-background', 'auto-edge', 'local-rembg', 'local-birefnet', 'local-sam'];
+    const rawKind = req.get('X-Mask-Kind');
+    const rawSource = req.get('X-Mask-Source');
+    const allowedSources: SkuMaskSource[] = ['auto', 'manual', 'local-model'];
+    const metadata = {
+      ...(rawKind && allowedKinds.includes(rawKind as SkuMaskKind) ? { kind: rawKind as SkuMaskKind } : {}),
+      ...(rawSource && allowedSources.includes(rawSource as SkuMaskSource) ? { source: rawSource as SkuMaskSource } : { source: 'manual' as const }),
+    };
+    res.json(await saveSkuMask(store, req.params.id, req.params.skuId, body, metadata));
   });
 
   app.post('/api/projects/:id/skus/:skuId/mask/confirm', async (req, res) => {
@@ -248,13 +369,48 @@ export function createApp(options: AppOptions = {}) {
 
   app.patch('/api/projects/:id/assets/:assetId', async (req, res) => {
     const body = assetPatchSchema.parse(req.body ?? {});
-    res.json(await generation.setAssetLock(req.params.id, req.params.assetId, body.locked));
+    res.json(await generation.patchAsset(req.params.id, req.params.assetId, { locked: body.locked, strategy: body.strategy }));
   });
 
   // 本地重排：只重合成文字、背景与位置，不调用任何图像模型。
   app.post('/api/projects/:id/assets/:assetId/relayout', async (req, res) => {
     const override = layoutOverrideSchema.parse(req.body ?? {});
     res.json(await generation.relayout(req.params.id, req.params.assetId, override));
+  });
+
+
+  // 自定义背景：只是本地裁切与存储，不调用图像模型；前端随后调用本地重排。
+  app.post('/api/projects/:id/assets/:assetId/background', express.raw({ type: ['image/jpeg', 'image/png', 'image/webp'], limit: '25mb' }), async (req, res) => {
+    if (!Buffer.isBuffer(req.body) || !req.body.length) throw new BadRequestError('请上传 JPG、PNG 或 WebP 背景图');
+    await saveCustomBackground(store, req.params.id, req.params.assetId, req.body);
+    res.json(await store.get(req.params.id));
+  });
+
+  app.delete('/api/projects/:id/assets/:assetId/background', async (req, res) => {
+    await removeCustomBackground(store, req.params.id, req.params.assetId);
+    res.json(await store.get(req.params.id));
+  });
+
+  app.get('/api/projects/:id/assets/:assetId/background.jpg', async (req, res) => {
+    const project = await store.get(req.params.id);
+    res.setHeader('Cache-Control', 'no-store');
+    res.type('jpeg').sendFile(customBackgroundFile(store, project, req.params.assetId));
+  });
+
+  // 合体图必须由用户显式选择至少两个已确认商品层的 SKU，只进入公共素材库。
+  app.post('/api/projects/:id/composites', async (req, res) => {
+    const body = compositeCreateSchema.parse(req.body ?? {});
+    res.json(await createComposite(store, req.params.id, body));
+  });
+
+  app.patch('/api/projects/:id/composites/:compositeId', async (req, res) => {
+    const body = compositePatchSchema.parse(req.body ?? {});
+    res.json(await updateComposite(store, req.params.id, req.params.compositeId, body));
+  });
+
+  app.delete('/api/projects/:id/composites/:compositeId', async (req, res) => {
+    await removeComposite(store, req.params.id, req.params.compositeId);
+    res.status(204).end();
   });
 
   app.get('/api/projects/:id/export.zip', async (req, res, next) => {
@@ -269,8 +425,34 @@ export function createApp(options: AppOptions = {}) {
       const filename = store.assetPath(project.id, asset.id);
       if (existsSync(filename)) archive.file(filename, { name: `assets/${asset.kind}/${asset.name}` });
     }
+    for (const composite of project.composites) {
+      const filename = store.compositeDiskPath(project.id, composite.id);
+      if (existsSync(filename)) archive.file(filename, { name: 'composites/' + composite.id + '.jpg' });
+    }
     archive.append(JSON.stringify(project, null, 2), { name: 'listing.json' });
     archive.append(copyAsText(project), { name: '上架文案.txt' });
+    archive.append(JSON.stringify(buildUsageRecord(project), null, 2), { name: '用量记录.json' });
+    archive.append(buildRiskReport(project), { name: '风险说明.txt' });
+    const aiAssets = project.assets.filter((asset) => asset.aiCreative);
+    if (aiAssets.length) {
+      archive.append([
+        'AI 创意图说明',
+        '以下素材的商品像素由图像生成模型参与重绘，不是「严格一致」原图合成；发布前请逐张核对商品外形、颜色、材质、数量与配件。',
+        '',
+        ...aiAssets.map((asset) => '- ' + asset.name + '：角色「' + asset.role + '」，策略 AI 自主，模型 ' + (asset.model || '未记录')),
+      ].join('\n'), { name: 'AI创意图说明.txt' });
+    }
+    const backgroundAssets = project.assets.filter((asset) => asset.background && !asset.aiCreative);
+    if (backgroundAssets.length) {
+      archive.append([
+        'AI 空背景说明',
+        '以下素材中只有背景由图像模型生成；商品像素来自你的原图或已确认的不可变商品层，文字与版式由本地合成，没有交给模型重画。',
+        '',
+        ...backgroundAssets.map((asset) => '- ' + asset.name + '：模型 ' + (asset.background?.model || '未记录')
+          + '，背景尺寸 ' + (asset.background?.size || '未记录')
+          + '，参考图 ' + (asset.request?.referenceCount ?? 0) + ' 张'),
+      ].join('\n'), { name: 'AI空背景说明.txt' });
+    }
     archive.append([
       '上架素材包',
       `项目：${project.name}`,
@@ -280,8 +462,11 @@ export function createApp(options: AppOptions = {}) {
       `- assets/main：${project.assets.filter((asset) => asset.kind === 'main').length} 张 800x800 JPG 主图`,
       `- assets/detail：${project.assets.filter((asset) => asset.kind === 'detail').length} 张 750x1000 JPG 详情图`,
       `- assets/sku：${project.assets.filter((asset) => asset.kind === 'sku').length} 张 800x800 JPG SKU 图`,
+      `- composites：${project.composites.length} 张多 SKU 合体图（仅公共素材库，不替换上架素材）`,
       '- listing.json：项目、素材与文案结构化数据',
       '- 上架文案.txt：可直接编辑的文案',
+      '- 风险说明.txt：AI 参与范围、待确认事实与发布前核对项',
+      '- 用量记录.json：项目与素材的模型、请求、审稿与合体记录',
       '',
       '发布前请核对商品规格、图片与店铺服务说明。',
     ].join('\n'), { name: 'README.txt' });
@@ -294,7 +479,7 @@ export function createApp(options: AppOptions = {}) {
   });
 
   const settingsFile = path.join(dataRoot, 'settings.json');
-  const defaultSettings = { imageApiBaseUrl: '', imageApiKey: '', imageModel: '', textApiBaseUrl: '', textApiKey: '', textModel: '', generationMode: 'auto' as const };
+  const defaultSettings = { imageApiBaseUrl: '', imageApiKey: '', imageModel: '', textApiBaseUrl: '', textApiKey: '', textModel: '', visionModel: '', generationMode: 'auto' as const };
 
   function readSettings() {
     try {
@@ -308,6 +493,7 @@ export function createApp(options: AppOptions = {}) {
     const baseUrl = settings.imageApiBaseUrl || settings.textApiBaseUrl || '';
     const imageModel = settings.imageModel || '';
     const textModel = settings.textModel || '';
+    const visionModel = settings.visionModel || '';
     const setOrClear = (envKey: string, value: string) => {
       if (value) process.env[envKey] = value;
       else delete process.env[envKey];
@@ -316,6 +502,7 @@ export function createApp(options: AppOptions = {}) {
     setOrClear('AI_BASE_URL', baseUrl);
     setOrClear('AI_IMAGE_MODEL', imageModel);
     setOrClear('AI_TEXT_MODEL', textModel);
+    setOrClear('AI_VISION_MODEL', visionModel);
   }
 
   app.get('/api/settings', (_req, res) => {
@@ -327,7 +514,7 @@ export function createApp(options: AppOptions = {}) {
     const body = req.body ?? {};
     const current = readSettings();
     const next = { ...current };
-    const textFields = ['imageApiBaseUrl','imageModel','textApiBaseUrl','textModel','generationMode'] as const;
+    const textFields = ['imageApiBaseUrl','imageModel','textApiBaseUrl','textModel','visionModel','generationMode'] as const;
     for (const f of textFields) { if (typeof body[f] === 'string') next[f] = body[f]; }
     if (typeof body.imageApiKey === 'string' && !body.imageApiKey.startsWith('•••')) next.imageApiKey = body.imageApiKey;
     if (typeof body.textApiKey === 'string' && !body.textApiKey.startsWith('•••')) next.textApiKey = body.textApiKey;
@@ -336,7 +523,29 @@ export function createApp(options: AppOptions = {}) {
     res.json({ ok: true });
   });
 
-  applySettingsToEnv(readSettings() as Record<string, string>);
+  // 只有设置文件里实际写过的字段才覆盖环境变量；否则首次启动会把 .env / 启动器注入的配置清空。
+  function applyStoredSettings() {
+    if (!fsExistsSync(settingsFile)) return;
+    let stored: Record<string, unknown>;
+    try {
+      stored = JSON.parse(readFileSync(settingsFile, 'utf-8')) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    const has = (key: string) => Object.prototype.hasOwnProperty.call(stored, key);
+    const text = (key: string) => (typeof stored[key] === 'string' ? stored[key] as string : '');
+    const setOrClear = (envKey: string, value: string) => {
+      if (value) process.env[envKey] = value;
+      else delete process.env[envKey];
+    };
+    if (has('imageApiKey') || has('textApiKey')) setOrClear('AI_API_KEY', text('imageApiKey') || text('textApiKey'));
+    if (has('imageApiBaseUrl') || has('textApiBaseUrl')) setOrClear('AI_BASE_URL', text('imageApiBaseUrl') || text('textApiBaseUrl'));
+    if (has('imageModel')) setOrClear('AI_IMAGE_MODEL', text('imageModel'));
+    if (has('textModel')) setOrClear('AI_TEXT_MODEL', text('textModel'));
+    if (has('visionModel')) setOrClear('AI_VISION_MODEL', text('visionModel'));
+  }
+
+  applyStoredSettings();
 
   app.get('/api/magpie/probe', async (req, res) => {
     const rawBase = typeof req.query.baseUrl === 'string' && req.query.baseUrl.trim()

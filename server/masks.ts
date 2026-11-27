@@ -2,15 +2,21 @@ import { existsSync, readFileSync } from 'node:fs';
 import { BadRequestError, ConflictError } from './errors.ts';
 import { NotFoundError, type ProjectStore } from './store.ts';
 import { autoMask, buildProductLayer, orientedSource, sha256, validateMaskPng, writePng } from './productLayer.ts';
-import { resolveSkuSource } from './project.ts';
-import type { Project, Sku } from './types.ts';
+import { markCompositesStale, resolveSkuSource } from './project.ts';
+import type { Project, Sku, SkuMaskKind, SkuMaskSource } from './types.ts';
+
+export interface SkuMaskMetadata {
+  kind?: SkuMaskKind;
+  coverage?: number;
+  source?: SkuMaskSource;
+}
 
 export interface AutoMaskPayload {
   dataUrl: string;
   width: number;
   height: number;
   coverage: number;
-  kind: 'alpha' | 'white-background';
+  kind: 'alpha' | 'white-background' | 'auto-edge';
 }
 
 function findSku(project: Project, skuId: string): Sku {
@@ -40,11 +46,23 @@ export async function autoSkuMask(store: ProjectStore, projectId: string, skuId:
 }
 
 /** 保存草稿蒙版：白色为保留，黑色为透明。状态回到待确认。 */
-export async function saveSkuMask(store: ProjectStore, projectId: string, skuId: string, png: Buffer): Promise<Project> {
+export async function saveSkuMask(
+  store: ProjectStore,
+  projectId: string,
+  skuId: string,
+  png: Buffer,
+  metadata: SkuMaskMetadata = {},
+): Promise<Project> {
   const project = await store.get(projectId);
   assertEditable(project);
   findSku(project, skuId);
   const size = await validateMaskPng(png);
+  const sourcePath = store.sourcePath(project, resolveSkuSource(project, findSku(project, skuId)));
+  const source = await orientedSource(sourcePath);
+  if (size.width !== source.width || size.height !== source.height) {
+    throw new BadRequestError('蒙版尺寸必须与商品原图一致（' + source.width + '×' + source.height + '），请重新导出蒙版');
+  }
+  const sourceHash = sha256(source.png);
   const diskPath = store.maskDiskPath(projectId, skuId);
   await writePng(diskPath, png);
   const maskUrl = '/data/projects/' + projectId + '/masks/' + diskPath.split(/[\\/]/).pop();
@@ -52,11 +70,16 @@ export async function saveSkuMask(store: ProjectStore, projectId: string, skuId:
     const target = findSku(latest, skuId);
     target.maskStatus = 'needs-review';
     target.maskPath = maskUrl;
+    target.sourceHash = sourceHash;
+    target.maskSourceHash = sourceHash;
     target.maskHash = sha256(png);
     target.maskUpdatedAt = new Date().toISOString();
+    target.maskSource = metadata.source ?? 'manual';
+    if (metadata.kind) target.maskKind = metadata.kind;
+    else delete target.maskKind;
+    target.maskCoverage = size.coverage;
     delete target.productLayerPath;
     delete target.productLayerHash;
-    void size;
   });
 }
 
@@ -68,9 +91,12 @@ export async function confirmSkuMask(store: ProjectStore, projectId: string, sku
   const maskPath = store.maskDiskPath(projectId, skuId);
   if (!existsSync(maskPath)) throw new BadRequestError('请先保存蒙版，再确认商品层');
   const maskPng = readFileSync(maskPath);
-  await validateMaskPng(maskPng);
+  const maskSize = await validateMaskPng(maskPng);
   const sourcePath = store.sourcePath(project, resolveSkuSource(project, sku));
   const source = await orientedSource(sourcePath);
+  if (maskSize.width !== source.width || maskSize.height !== source.height) {
+    throw new BadRequestError('蒙版尺寸与商品原图不一致，请重新保存匹配尺寸的蒙版');
+  }
   const layer = await buildProductLayer({ sourcePath, maskPng });
   const layerPath = store.productLayerDiskPath(projectId, skuId);
   await writePng(layerPath, layer.png);
@@ -85,6 +111,7 @@ export async function confirmSkuMask(store: ProjectStore, projectId: string, sku
     target.productLayerPath = layerUrl;
     target.productLayerHash = layer.hash;
     target.maskUpdatedAt = new Date().toISOString();
+    markCompositesStale(latest);
   });
 }
 

@@ -7,6 +7,7 @@ import path from 'node:path';
 import sharp from 'sharp';
 import { createApp } from '../server/app.ts';
 import type { RuntimeConfig } from '../server/config.ts';
+import { PROJECT_SCHEMA_VERSION } from '../server/project.ts';
 import type { CreativePlan, Project } from '../server/types.ts';
 
 const baseConfig: RuntimeConfig = {
@@ -16,6 +17,7 @@ const baseConfig: RuntimeConfig = {
   aiConfigured: false,
   textConfigured: false,
   visionConfigured: false,
+  imageBudget: 60,
   requestTimeoutMs: 100,
 };
 
@@ -64,7 +66,7 @@ function jsonInit(body: unknown): RequestInit {
 test('零输入也能形成完整创意方案，未确认事实不会进入文案，锁定素材不被方案覆盖', { timeout: 60_000 }, async (t) => {
   const { request, project } = await createHarness(t, { brief: emptyBrief });
   const projectUrl = '/api/projects/' + project.id;
-  assert.equal(project.schemaVersion, 3);
+  assert.equal(project.schemaVersion, PROJECT_SCHEMA_VERSION);
   assert.equal(project.name, '未命名商品');
   assert.equal(project.automationMode, 'one-click');
   assert.equal(project.consistencyMode, 'strict');
@@ -93,7 +95,8 @@ test('零输入也能形成完整创意方案，未确认事实不会进入文�
   assert.equal(plan.heroSkuId, project.skus[0].id);
   assert.ok(plan.storyboard.every((item) => project.assets.some((asset) => asset.id === item.assetId)));
   assert.ok(plan.storyboard.every((item) => ['clean', 'editorial', 'poster'].includes(item.templateId)));
-  assert.ok(plan.storyboard.every((item) => item.headline.length > 0 && item.subline.length > 0));
+  assert.ok(plan.storyboard.every((item) => typeof item.headline === 'string' && typeof item.subline === 'string'));
+  assert.ok(plan.storyboard.filter((item) => item.role.includes('白底')).every((item) => item.headline === '' && item.subline === ''));
   assert.ok(plan.storyboard.every((item) => !['白底主图', '场景主图', '卖点主图', '细节主图', '信任主图', '首屏海报', 'SKU 展示'].includes(item.headline)));
   assert.ok(plan.storyboard.every((item) => !/^商品\s*·/.test(item.headline)));
   assert.ok(plan.storyboard.every((item) => !/主图|海报/.test(item.subline)));
@@ -109,10 +112,18 @@ test('零输入也能形成完整创意方案，未确认事实不会进入文�
   assert.equal(applied.heroSkuId, plan.heroSkuId);
   assert.equal(applied.name, '商品 · ' + plan.designDna.name);
   const firstAsset = applied.assets[0];
-  assert.ok(firstAsset.layout?.headline);
+  assert.ok(firstAsset.layout);
   assert.equal(firstAsset.layout?.templateId, plan.storyboard[0].templateId);
   assert.equal(firstAsset.layout?.headline, applied.creativePlan?.storyboard[0].headline);
-  assert.notEqual(firstAsset.layout?.headline, '未命名商品');
+  if (firstAsset.role.includes('白底')) {
+    assert.equal(firstAsset.layout?.headline, '');
+    assert.equal(firstAsset.layout?.subline, '');
+    assert.equal(firstAsset.layout?.showText, false);
+    assert.equal(firstAsset.layout?.showFooter, false);
+  } else {
+    assert.ok(firstAsset.layout?.headline);
+    assert.notEqual(firstAsset.layout?.headline, '未命名商品');
+  }
 
   const lockResponse = await request(projectUrl + '/assets/' + firstAsset.id, {
     method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ locked: true }),

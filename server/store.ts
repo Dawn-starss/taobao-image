@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import sharp from 'sharp';
-import { DEFAULT_ASSET_PLAN, migrateProject, rebuildAssets } from './project.ts';
+import { DEFAULT_ASSET_PLAN, migrateProject, PROJECT_SCHEMA_VERSION, rebuildAssets } from './project.ts';
 import type { AssetPlan, AutomationMode, Brief, ConsistencyMode, GenerationMode, Project, UploadedImage } from './types.ts';
 
 export class NotFoundError extends Error {
@@ -19,6 +19,26 @@ interface CreateProjectInput {
   assetPlan?: AssetPlan;
   automationMode?: AutomationMode;
   consistencyMode?: ConsistencyMode;
+}
+
+const RETRYABLE_RENAME = new Set(['EPERM', 'EBUSY', 'EACCES', 'EEXIST']);
+
+/** Windows 上杀毒或索引服务可能短暂占用目标文件，原子替换需要少量重试。 */
+async function replaceWithRetry(from: string, to: string): Promise<void> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    try {
+      await rename(from, to);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (!code || !RETRYABLE_RENAME.has(code)) throw error;
+      lastError = error;
+      await new Promise((resolve) => setTimeout(resolve, 25 * (attempt + 1)));
+    }
+  }
+  await rm(from, { force: true }).catch(() => undefined);
+  throw lastError;
 }
 
 function safeId(id: string): string {
@@ -64,6 +84,20 @@ export class ProjectStore {
     return path.join(this.projectDir(projectId), 'product-layers', `${safeId(skuId)}.png`);
   }
 
+  /** 严格一致模式下模型只产出空背景，单独存放，便于本地重排复用而不重复计费。 */
+  backgroundDiskPath(projectId: string, assetId: string): string {
+    return path.join(this.projectDir(projectId), 'backgrounds', `${safeId(assetId)}.jpg`);
+  }
+
+  /** 用户上传的本地背景优先于 AI 空背景，只存本地文件。 */
+  customBackgroundDiskPath(projectId: string, assetId: string): string {
+    return path.join(this.projectDir(projectId), 'backgrounds', `${safeId(assetId)}-custom.jpg`);
+  }
+
+  compositeDiskPath(projectId: string, compositeId: string): string {
+    return path.join(this.projectDir(projectId), 'composites', `${safeId(compositeId)}.jpg`);
+  }
+
   sourcePath(project: Project, source: UploadedImage): string {
     const filename = path.basename(new URL(source.url, 'http://local').pathname);
     return path.join(this.projectDir(project.id), 'source', filename);
@@ -97,7 +131,7 @@ export class ProjectStore {
 
       const skuId = randomUUID();
       const project: Project = {
-        schemaVersion: 3,
+        schemaVersion: PROJECT_SCHEMA_VERSION,
         id,
         name: [input.brief.brand, input.brief.category].filter(Boolean).join(' ') || '未命名商品',
         createdAt: now,
@@ -118,9 +152,12 @@ export class ProjectStore {
         assetPlan: input.assetPlan ?? { ...DEFAULT_ASSET_PLAN },
         automationMode: input.automationMode ?? 'one-click',
         consistencyMode: input.consistencyMode ?? 'strict',
+        lockedFields: [],
         brief: input.brief,
         copy: null,
         assets: [],
+        composites: [],
+        usage: { imageCalls: 0, successfulImages: 0, visionCalls: 0, totalTokens: 0 },
         generationMode: input.generationMode,
         progress: 0,
       };
@@ -168,7 +205,7 @@ export class ProjectStore {
     const filename = this.projectJsonPath(project.id);
     const temporary = `${filename}.${randomUUID()}.tmp`;
     await writeFile(temporary, JSON.stringify(project, null, 2), 'utf8');
-    await rename(temporary, filename);
+    await replaceWithRetry(temporary, filename);
     return project;
   }
 

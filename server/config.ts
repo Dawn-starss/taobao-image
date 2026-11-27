@@ -7,6 +7,9 @@ export interface RuntimeConfig {
   textConfigured: boolean;
   /** 只有显式配置视觉模型时才认为可读图；否则创意方案只能走文字/本地降级。 */
   visionConfigured: boolean;
+  visionModel?: string;
+  /** 单项目图像生成尝试上限；超出后严格一致回退本地背景，AI 自主直接拒绝。 */
+  imageBudget: number;
   requestTimeoutMs: number;
 }
 
@@ -19,7 +22,9 @@ export function getRuntimeConfig(env: NodeJS.ProcessEnv = process.env): RuntimeC
   const explicitImageModel = Boolean(env.AI_IMAGE_MODEL || env.OPENAI_IMAGE_MODEL);
   const imageModel = env.AI_IMAGE_MODEL || env.OPENAI_IMAGE_MODEL || 'doubao-seedream-4-0-250828';
   const textModel = env.AI_TEXT_MODEL || env.OPENAI_TEXT_MODEL;
+  const visionModel = env.AI_VISION_MODEL || env.OPENAI_VISION_MODEL;
   const parsedTimeout = Number(env.AI_TIMEOUT_MS);
+  const parsedBudget = Number(env.AI_IMAGE_BUDGET);
   return {
     apiKey,
     baseUrl,
@@ -27,7 +32,9 @@ export function getRuntimeConfig(env: NodeJS.ProcessEnv = process.env): RuntimeC
     textModel,
     aiConfigured: Boolean(apiKey && explicitImageModel),
     textConfigured: Boolean(apiKey && textModel),
-    visionConfigured: Boolean(apiKey && (env.AI_VISION_MODEL || env.OPENAI_VISION_MODEL)),
+    visionConfigured: Boolean(apiKey && visionModel),
+    visionModel,
+    imageBudget: Number.isFinite(parsedBudget) && parsedBudget > 0 ? Math.floor(parsedBudget) : 60,
     requestTimeoutMs: Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? parsedTimeout : 180_000,
   };
 }

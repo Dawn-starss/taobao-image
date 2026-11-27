@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { applyProjectStructure, migrateProject, rebuildAssets, resolveAssetSource, resolveHeroSource } from '../server/project.ts';
+import { applyProjectStructure, migrateProject, PROJECT_SCHEMA_VERSION, rebuildAssets, resolveAssetSource, resolveHeroSource } from '../server/project.ts';
 import { ProjectStore } from '../server/store.ts';
 import type { Project, SkuInput } from '../server/types.ts';
 
@@ -19,14 +19,14 @@ function skuInput(id: string, name: string, imageIds: string[]): SkuInput {
 
 function makeProject(): Project {
   const project = {
-    schemaVersion: 2, id: 'project-test', name: '测试项目', createdAt: '2026-01-01T00:00:00.000Z',
+    schemaVersion: 4, id: 'project-test', name: '测试项目', createdAt: '2026-01-01T00:00:00.000Z',
     updatedAt: '2026-01-01T00:00:00.000Z', status: 'draft',
     sourceImages: [
       { id: 'image-a', name: 'A.png', url: '/a.png', size: 1, mimeType: 'image/png' },
       { id: 'image-b', name: 'B.png', url: '/b.png', size: 1, mimeType: 'image/png' },
     ],
     skus: [], heroSkuId: '', assetPlan: { main: 5, detail: 10, skuPerSku: 1 },
-    automationMode: 'one-click', consistencyMode: 'strict', brief, copy: null, assets: [],
+    automationMode: 'one-click', consistencyMode: 'strict', lockedFields: [], brief, copy: null, assets: [], composites: [],
     generationMode: 'offline', progress: 0,
   } as Project;
   applyProjectStructure(project, { skus: [skuInput('sku-a', '款式 A', ['image-a', 'image-b'])], heroSkuId: 'sku-a' });
@@ -39,7 +39,7 @@ test('一个项目可拆分多个 SKU，标准方案与参考图映射正确', (
     skus: [skuInput('sku-a', '款式 A', ['image-a']), skuInput('sku-b', '款式 B', ['image-b'])],
     heroSkuId: 'sku-b',
   });
-  assert.equal(project.schemaVersion, 3);
+  assert.equal(project.schemaVersion, PROJECT_SCHEMA_VERSION);
   assert.equal(project.heroSkuId, 'sku-b');
   assert.equal(project.assets.filter((asset) => asset.kind === 'main').length, 5);
   assert.equal(project.assets.filter((asset) => asset.kind === 'detail').length, 10);
@@ -88,7 +88,7 @@ test('旧项目迁移保留原素材和文案，并补齐单 SKU 与 SKU 图', (
   const originalAssets = structuredClone(legacy.assets);
   const { project: migrated, changed } = migrateProject(legacy);
   assert.equal(changed, true);
-  assert.equal(migrated.schemaVersion, 3);
+  assert.equal(migrated.schemaVersion, PROJECT_SCHEMA_VERSION);
   assert.equal(migrated.skus.length, 1);
   assert.deepEqual(migrated.skus[0].sourceImageIds, ['image-a', 'image-b']);
   assert.equal(migrated.copy?.selectedTitle, '保留文案');
@@ -121,7 +121,7 @@ test('ProjectStore 读取时持久化迁移且不刷新旧项目更新时间', a
   await mkdir(directory, { recursive: true });
   await writeFile(path.join(directory, 'project.json'), JSON.stringify(legacy), 'utf8');
   const migrated = await store.get('project-test');
-  assert.equal(migrated.schemaVersion, 3);
+  assert.equal(migrated.schemaVersion, PROJECT_SCHEMA_VERSION);
   assert.equal(migrated.updatedAt, '2026-01-01T00:00:00.000Z');
   const persisted = JSON.parse(await readFile(path.join(directory, 'project.json'), 'utf8')) as Project;
   assert.equal(persisted.skus.length, 1);
