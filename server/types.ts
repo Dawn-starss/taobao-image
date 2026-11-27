@@ -1,3 +1,5 @@
+import type { AssetLayout } from './layout.ts';
+
 export interface UploadedImage {
   id: string;
   name: string;
@@ -51,6 +53,10 @@ export interface Sku extends SkuInput {
   maskStatus: MaskStatus;
   maskPath?: string;
   productLayerPath?: string;
+  sourceHash?: string;
+  maskHash?: string;
+  productLayerHash?: string;
+  maskUpdatedAt?: string;
 }
 
 export interface AssetPlan {
@@ -74,6 +80,8 @@ export interface Asset {
   prompt: string;
   provider: string;
   skuIds: string[];
+  layout?: AssetLayout;
+  locked?: boolean;
   error?: string;
 }
 

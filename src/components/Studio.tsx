@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { api } from '../lib/api'
-import type { Asset, Brief, GenerationMode, Health, ListingCopy, Project } from '../types'
+import type { Asset, Brief, GenerationMode, Health, LayoutOverride, LayoutTemplateId, ListingCopy, Project } from '../types'
 import { Icon } from './Icon'
 import { AssetCard } from './AssetCard'
 import { CopyPanel } from './CopyPanel'
@@ -18,6 +18,9 @@ export function Studio({ project, health, onChange, onBack, notify }: {
   const [previewId, setPreviewId] = useState<string | null>(null)
   const [prompt, setPrompt] = useState('')
   const [assetBusy, setAssetBusy] = useState(false)
+  const [layoutBusy, setLayoutBusy] = useState(false)
+  const [lockBusy, setLockBusy] = useState(false)
+  const [layoutForm, setLayoutForm] = useState({ templateId: 'clean' as LayoutTemplateId, headline: '', subline: '', productScale: 1, offsetX: 0, offsetY: 0 })
   const [copyBusy, setCopyBusy] = useState(false)
   const busy = project.status === 'generating'
   const assets = useMemo(() => project.assets.filter(asset => asset.kind === tab), [project.assets, tab])
@@ -31,11 +34,27 @@ export function Studio({ project, health, onChange, onBack, notify }: {
     return () => window.clearInterval(timer)
   }, [project.id, busy, onChange])
   useEffect(() => { if (preview) setPrompt(preview.prompt) }, [previewId, preview?.prompt])
+  useEffect(() => {
+    if (!preview) return
+    setLayoutForm({
+      templateId: preview.layout?.templateId ?? 'clean',
+      headline: preview.layout?.headline ?? '',
+      subline: preview.layout?.subline ?? '',
+      productScale: preview.layout?.productScale ?? 1,
+      offsetX: preview.layout?.offsetX ?? 0,
+      offsetY: preview.layout?.offsetY ?? 0,
+    })
+  }, [previewId, preview?.layout?.updatedAt])
 
   const generateAll = async () => {
     if (structureDirty) { notify('请先保存 SKU 与素材设置，再开始生成'); return }
-    try { onChange(await api.generate(project.id)); notify(`已开始生成 ${project.assets.length} 张图片与上架文案`) }
-    catch (error) { notify(error instanceof Error ? error.message : '生成失败') }
+    const locked = project.assets.filter(asset => asset.locked).length
+    const pending = project.assets.length - locked
+    if (!pending) { notify('所有素材都已锁定，请先解锁再生成'); return }
+    try {
+      onChange(await api.generate(project.id))
+      notify(locked ? `已开始生成 ${pending} 张图片，${locked} 张已锁定会跳过` : `已开始生成 ${pending} 张图片与上架文案`)
+    } catch (error) { notify(error instanceof Error ? error.message : '生成失败') }
   }
   const regenerate = async (asset: Asset, customPrompt?: string) => {
     if (structureDirty) { notify('请先保存 SKU 与素材设置，再重新生成'); return }
@@ -44,6 +63,35 @@ export function Studio({ project, health, onChange, onBack, notify }: {
     try { onChange(await api.regenerateAsset(project.id, asset.id, customPrompt)); notify(`「${asset.name}」已更新`) }
     catch (error) { notify(error instanceof Error ? error.message : '重新生成失败') }
     finally { setAssetBusy(false) }
+  }
+  const applyLayout = async () => {
+    if (!preview || layoutBusy) return
+    setLayoutBusy(true)
+    try {
+      const override: LayoutOverride = {
+        templateId: layoutForm.templateId,
+        productScale: layoutForm.productScale,
+        offsetX: layoutForm.offsetX,
+        offsetY: layoutForm.offsetY,
+      }
+      if (layoutForm.headline.trim()) override.headline = layoutForm.headline.trim()
+      if (layoutForm.subline.trim()) override.subline = layoutForm.subline.trim()
+      onChange(await api.relayout(project.id, preview.id, override))
+      notify('已本地重排：背景、阴影与文字重新合成，商品像素未改动')
+    } catch (error) {
+      notify(error instanceof Error ? error.message : '本地重排失败')
+    } finally { setLayoutBusy(false) }
+  }
+  const toggleLock = async () => {
+    if (!preview || lockBusy) return
+    setLockBusy(true)
+    try {
+      const updated = await api.setAssetLock(project.id, preview.id, !preview.locked)
+      onChange(updated)
+      notify(preview.locked ? '已解锁素材' : '已锁定素材，批量生成会跳过它')
+    } catch (error) {
+      notify(error instanceof Error ? error.message : '素材锁定操作失败')
+    } finally { setLockBusy(false) }
   }
   const saveCopy = async (copy: ListingCopy) => {
     try { onChange(await api.update(project.id, { copy })) } catch (error) { notify(error instanceof Error ? error.message : '文案保存失败') }
@@ -94,9 +142,25 @@ export function Studio({ project, health, onChange, onBack, notify }: {
       <div className="preview-modal-image"><img src={preview.url} alt={preview.name}/></div>
       <div className="preview-settings"><div className="preview-title"><div><span>{preview.kind === 'main' ? '商品主图' : preview.kind === 'detail' ? '详情页图片' : 'SKU 图'}</span><h2>{preview.name}</h2>{preview.skuIds.length > 0 && <small>参考：{preview.skuIds.map(id => project.skus.find(sku => sku.id === id)?.name ?? id).join('、')}</small>}</div><button className="icon-button" onClick={() => setPreviewId(null)}><Icon name="close"/></button></div>
         <div className="preview-spec"><span>{preview.width} × {preview.height} px</span><span>JPG</span><span>{preview.provider}</span></div>
-        <label className="prompt-label">生成提示词 <span>可修改后重新生成</span></label><textarea value={prompt} onChange={e => setPrompt(e.target.value)} rows={9}/>
+        <div className="layout-editor">
+          <div className="layout-editor-head"><span>本地排版</span><em>不调用图像模型</em></div>
+          <div className="layout-row">
+            <label>模板<select value={layoutForm.templateId} onChange={event => setLayoutForm(current => ({ ...current, templateId: event.target.value as LayoutTemplateId }))} disabled={preview.locked}><option value="clean">净白主图</option><option value="editorial">杂志分栏</option><option value="poster">氛围海报</option></select></label>
+            <label>商品大小<input type="range" min="0.5" max="1.4" step="0.05" value={layoutForm.productScale} onChange={event => setLayoutForm(current => ({ ...current, productScale: Number(event.target.value) }))} disabled={preview.locked}/><span>{Math.round(layoutForm.productScale * 100)}%</span></label>
+          </div>
+          <label className="layout-text">标题<input value={layoutForm.headline} maxLength={60} placeholder={preview.layout?.headline ?? '默认使用商品名称'} onChange={event => setLayoutForm(current => ({ ...current, headline: event.target.value }))} disabled={preview.locked}/></label>
+          <label className="layout-text">副标题<input value={layoutForm.subline} maxLength={80} placeholder={preview.layout?.subline ?? '默认使用款式与风格'} onChange={event => setLayoutForm(current => ({ ...current, subline: event.target.value }))} disabled={preview.locked}/></label>
+          <div className="layout-row">
+            <label>水平位移<input type="range" min="-220" max="220" step="2" value={layoutForm.offsetX} onChange={event => setLayoutForm(current => ({ ...current, offsetX: Number(event.target.value) }))} disabled={preview.locked}/><span>{layoutForm.offsetX}</span></label>
+            <label>垂直位移<input type="range" min="-220" max="220" step="2" value={layoutForm.offsetY} onChange={event => setLayoutForm(current => ({ ...current, offsetY: Number(event.target.value) }))} disabled={preview.locked}/><span>{layoutForm.offsetY}</span></label>
+          </div>
+          {preview.layout?.warnings && preview.layout.warnings.length > 0 && <p className="layout-warning">{preview.layout.warnings.join('；')}</p>}
+          <button className="secondary full-width" onClick={() => void applyLayout()} disabled={layoutBusy || preview.locked}>{layoutBusy ? <><span className="spinner dark"/>正在重排…</> : <><Icon name="layout" size={16}/> 按当前排版重新合成</>}</button>
+        </div>
+        <div className="preview-lock-row"><span>{preview.locked ? '该素材已锁定，批量生成会跳过' : '锁定素材可避免被批量生成覆盖'}</span><button className={preview.locked ? 'secondary' : 'ghost'} onClick={() => void toggleLock()} disabled={lockBusy}>{lockBusy ? '处理中…' : preview.locked ? '解锁素材' : '锁定素材'}</button></div>
+        <label className="prompt-label">生成提示词 <span>可修改后重新生成</span></label><textarea value={prompt} onChange={e => setPrompt(e.target.value)} rows={7} disabled={preview.locked}/>
         <div className="prompt-note">修改提示词只会重绘当前图片，不影响其他素材。</div>
-        <button className="primary full-width" onClick={() => void regenerate(preview, prompt)} disabled={assetBusy || structureDirty}>{assetBusy ? <><span className="spinner"/>正在重新生成…</> : <><Icon name="refresh" size={17}/> 按此提示词重新生成</>}</button>
+        <button className="primary full-width" onClick={() => void regenerate(preview, prompt)} disabled={assetBusy || structureDirty || preview.locked}>{preview.locked ? <><Icon name="layers" size={17}/> 素材已锁定</> : assetBusy ? <><span className="spinner"/>正在重新生成…</> : <><Icon name="refresh" size={17}/> 按此提示词重新生成</>}</button>
         <a className="secondary full-width" href={preview.url} download={`${preview.name}.jpg`}><Icon name="download" size={17}/> 下载当前图片</a>
       </div>
     </section></div>}

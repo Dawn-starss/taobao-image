@@ -4,6 +4,15 @@ export type AssetStatus = 'pending' | 'generating' | 'completed' | 'failed'
 export type AutomationMode = 'one-click' | 'guided' | 'advanced'
 export type ConsistencyMode = 'strict' | 'ai-creative'
 export type MaskStatus = 'pending' | 'needs-review' | 'confirmed'
+export type LayoutTemplateId = 'clean' | 'editorial' | 'poster'
+export interface AssetLayout {
+  templateId: LayoutTemplateId; headline: string; subline: string
+  productScale: number; offsetX: number; offsetY: number; updatedAt: string; warnings: string[]
+}
+export interface LayoutOverride {
+  templateId?: LayoutTemplateId; headline?: string; subline?: string
+  productScale?: number; offsetX?: number; offsetY?: number
+}
 
 export interface UploadedImage { id: string; name: string; url: string; size: number; mimeType: string }
 export interface Brief { category: string; brand: string; style: string; audience: string; extraInfo: string }
@@ -18,11 +27,15 @@ export interface SkuInput {
   id: string; name: string; sourceImageIds: string[]; coverImageId: string
   facts: SkuFacts; unconfirmedFields: string[]; price?: string; stock?: string; code?: string
 }
-export interface Sku extends SkuInput { order: number; maskStatus: MaskStatus; maskPath?: string; productLayerPath?: string }
+export interface Sku extends SkuInput {
+  order: number; maskStatus: MaskStatus; maskPath?: string; productLayerPath?: string
+  sourceHash?: string; maskHash?: string; productLayerHash?: string; maskUpdatedAt?: string
+}
 export interface AssetPlan { main: number; detail: number; skuPerSku: number }
 export interface Asset {
   id: string; kind: AssetKind; name: string; role: string; width: number; height: number
   url: string; status: AssetStatus; prompt: string; provider: string; skuIds: string[]; error?: string
+  layout?: AssetLayout; locked?: boolean
 }
 export interface Project {
   schemaVersion: number; id: string; name: string; createdAt: string; updatedAt: string

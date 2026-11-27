@@ -26,7 +26,8 @@ test('离线合成使用源图并输出指定尺寸的真实 JPG', async (t) => 
 
   for (const current of [asset('白底主图', 'main'), asset('首屏海报', 'detail')]) {
     const output = path.join(directory, `${current.role}.jpg`);
-    await renderOfflineAsset({ sourcePath: source, outputPath: output, asset: current, brief });
+    const result = await renderOfflineAsset({ productPath: source, outputPath: output, asset: current, brief, headline: current.role, subline: '示例副标题' });
+    assert.ok(['clean', 'editorial', 'poster'].includes(result.layout.templateId));
     const bytes = await readFile(output);
     assert.equal(bytes[0], 0xff);
     assert.equal(bytes[1], 0xd8);

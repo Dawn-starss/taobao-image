@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { api } from '../lib/api'
 import type { AssetPlan, Project, Sku, SkuInput } from '../types'
 import { Icon } from './Icon'
+import { MaskEditor } from './MaskEditor'
 
 function toInput(sku: Sku): SkuInput {
   return {
@@ -21,6 +22,7 @@ export function SkuManager({ project, busy, onChange, onDirtyChange, notify }: {
   const [heroSkuId, setHeroSkuId] = useState(project.heroSkuId)
   const [assetPlan, setAssetPlan] = useState<AssetPlan>({ ...project.assetPlan })
   const [open, setOpen] = useState(false)
+  const [editingSkuId, setEditingSkuId] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const [dirty, setDirty] = useState(false)
 
@@ -123,10 +125,11 @@ export function SkuManager({ project, busy, onChange, onDirtyChange, notify }: {
     } finally { setSaving(false) }
   }
 
+  const editingSku = editingSkuId ? project.skus.find(sku => sku.id === editingSkuId) : undefined
   const totalAssets = assetPlan.main + assetPlan.detail + assetPlan.skuPerSku * skus.length
   const heroName = skus.find(sku => sku.id === heroSkuId)?.name ?? '未设置'
 
-  return <section className="sku-manager">
+  return <><section className="sku-manager">
     <div className="sku-manager-heading">
       <Icon name="layers" size={16}/>
       <strong>SKU 与生成范围</strong>
@@ -143,6 +146,17 @@ export function SkuManager({ project, busy, onChange, onDirtyChange, notify }: {
             <input className="sku-name-input" value={sku.name} maxLength={60} onChange={event => updateSku(sku.id, current => ({ ...current, name: event.target.value }))} aria-label={'SKU ' + (skuIndex + 1) + ' 名称'}/>
             <div className="sku-row-actions"><button type="button" disabled={skuIndex === 0} onClick={() => moveSku(sku.id, -1)}>上移</button><button type="button" disabled={skuIndex === skus.length - 1} onClick={() => moveSku(sku.id, 1)}>下移</button><button type="button" disabled={sku.sourceImageIds.length < 2} onClick={() => splitSku(sku.id)}>拆分</button><button type="button" className="danger-text" disabled={skus.length <= 1} onClick={() => mergeSku(sku.id)}>合并</button></div>
           </div>
+          {(() => {
+            const maskSku = project.skus.find(item => item.id === sku.id)
+            const status = maskSku?.maskStatus ?? 'pending'
+            const label = status === 'confirmed' ? '商品层已确认' : status === 'needs-review' ? '蒙版待确认' : '未创建蒙版'
+            return <div className="sku-mask-row">
+              <span className={'sku-mask-chip ' + status}>{label}</span>
+              {maskSku?.productLayerPath && <img className="sku-mask-thumb" src={maskSku.productLayerPath + '?v=' + encodeURIComponent(maskSku.productLayerHash ?? '')} alt="商品层"/>}
+              <span className="sku-mask-hint">确认后商品像素不再被 AI 修改</span>
+              <button type="button" className="sku-mask-edit" onClick={() => setEditingSkuId(sku.id)} disabled={busy}>编辑蒙版</button>
+            </div>
+          })()}
           <div className="sku-source-grid">{project.sourceImages.map((image, imageIndex) => {
             const assigned = sku.sourceImageIds.includes(image.id)
             return <div className={'sku-source-item ' + (assigned ? 'assigned' : '')} key={image.id}>
@@ -167,4 +181,6 @@ export function SkuManager({ project, busy, onChange, onDirtyChange, notify }: {
       <div className="sku-manager-footer"><span>不会自动合成多款合影，也不会自动重试失败素材。</span><button className="primary" disabled={busy || saving || !skus.length} onClick={() => void save()}>{saving ? <><span className="spinner"/>正在保存…</> : '保存 SKU 与素材设置'}</button></div>
     </div>}
   </section>
+  {editingSku && <MaskEditor project={project} sku={editingSku} onSaved={onChange} onClose={() => setEditingSkuId(null)} notify={notify}/>}
+  </>
 }

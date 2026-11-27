@@ -8,7 +8,8 @@ import { readFileSync, writeFileSync, existsSync as fsExistsSync } from 'node:fs
 import { getRuntimeConfig, type RuntimeConfig } from './config.ts';
 import { AiNotConfiguredError, BadRequestError, ConflictError } from './errors.ts';
 import { GenerationService } from './generation.ts';
-import { assetPlanSchema, createBriefSchema, firstValidationMessage, freeformRequestSchema, generationModeSchema, patchProjectSchema, regenerateAssetSchema } from './schemas.ts';
+import { assetPatchSchema, assetPlanSchema, createBriefSchema, firstValidationMessage, freeformRequestSchema, generationModeSchema, layoutOverrideSchema, patchProjectSchema, regenerateAssetSchema } from './schemas.ts';
+import { autoSkuMask, confirmSkuMask, maskFile, productLayerFile, saveSkuMask } from './masks.ts';
 import { applyProjectStructure } from './project.ts';
 import { NotFoundError, ProjectStore } from './store.ts';
 import type { Project } from './types.ts';
@@ -175,6 +176,44 @@ export function createApp(options: AppOptions = {}) {
 
   app.post('/api/projects/:id/copy/regenerate', async (req, res) => {
     res.json(await generation.regenerateCopy(req.params.id));
+  });
+
+  // 阶段二：SKU 蒙版与不可变商品层。蒙版为 PNG（白=保留，黑=透明），不走 JSON。
+  app.post('/api/projects/:id/skus/:skuId/mask/auto', async (req, res) => {
+    res.json(await autoSkuMask(store, req.params.id, req.params.skuId));
+  });
+
+  app.put('/api/projects/:id/skus/:skuId/mask', express.raw({ type: 'image/png', limit: '25mb' }), async (req, res) => {
+    const body = req.body;
+    if (!Buffer.isBuffer(body) || body.length === 0) throw new BadRequestError('请上传 PNG 格式的蒙版');
+    res.json(await saveSkuMask(store, req.params.id, req.params.skuId, body));
+  });
+
+  app.post('/api/projects/:id/skus/:skuId/mask/confirm', async (req, res) => {
+    res.json(await confirmSkuMask(store, req.params.id, req.params.skuId));
+  });
+
+  app.get('/api/projects/:id/skus/:skuId/mask.png', async (req, res) => {
+    const project = await store.get(req.params.id);
+    res.setHeader('Cache-Control', 'no-store');
+    res.type('png').sendFile(maskFile(store, project, req.params.skuId));
+  });
+
+  app.get('/api/projects/:id/skus/:skuId/product-layer.png', async (req, res) => {
+    const project = await store.get(req.params.id);
+    res.setHeader('Cache-Control', 'no-store');
+    res.type('png').sendFile(productLayerFile(store, project, req.params.skuId));
+  });
+
+  app.patch('/api/projects/:id/assets/:assetId', async (req, res) => {
+    const body = assetPatchSchema.parse(req.body ?? {});
+    res.json(await generation.setAssetLock(req.params.id, req.params.assetId, body.locked));
+  });
+
+  // 本地重排：只重合成文字、背景与位置，不调用任何图像模型。
+  app.post('/api/projects/:id/assets/:assetId/relayout', async (req, res) => {
+    const override = layoutOverrideSchema.parse(req.body ?? {});
+    res.json(await generation.relayout(req.params.id, req.params.assetId, override));
   });
 
   app.get('/api/projects/:id/export.zip', async (req, res, next) => {

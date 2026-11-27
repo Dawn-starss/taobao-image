@@ -54,6 +54,14 @@ export class ProjectStore {
     return path.join(this.projectDir(projectId), 'assets', `${safeId(assetId)}.jpg`);
   }
 
+  maskDiskPath(projectId: string, skuId: string): string {
+    return path.join(this.projectDir(projectId), 'masks', `${safeId(skuId)}.png`);
+  }
+
+  productLayerDiskPath(projectId: string, skuId: string): string {
+    return path.join(this.projectDir(projectId), 'product-layers', `${safeId(skuId)}.png`);
+  }
+
   sourcePath(project: Project, source: UploadedImage): string {
     const filename = path.basename(new URL(source.url, 'http://local').pathname);
     return path.join(this.projectDir(project.id), 'source', filename);

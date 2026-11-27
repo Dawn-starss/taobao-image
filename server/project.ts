@@ -64,6 +64,8 @@ export function rebuildAssets(project: Project): void {
       prompt: existing?.prompt ?? buildAssetPrompt(definition.kind, definition.role, project.brief),
       provider: existing?.provider ?? 'pending',
       skuIds,
+      ...(existing?.layout ? { layout: existing.layout } : {}),
+      ...(existing?.locked ? { locked: true } : {}),
       ...(existing?.error ? { error: existing.error } : {}),
     };
   });
@@ -105,7 +107,17 @@ export function applyProjectStructure(project: Project, patch: ProjectStructureP
       }
       if (!input.sourceImageIds.includes(input.coverImageId)) throw new BadRequestError('SKU 封面必须来自该 SKU 的来源图');
       const existing = project.skus.find((sku) => sku.id === input.id);
-      return { ...existing, ...input, order, maskStatus: existing?.maskStatus ?? 'pending' };
+      const sourceChanged = !!existing && (existing.coverImageId !== input.coverImageId
+        || existing.sourceImageIds.join(',') !== input.sourceImageIds.join(','));
+      const merged: Sku = { ...existing, ...input, order, maskStatus: sourceChanged ? 'pending' : existing?.maskStatus ?? 'pending' };
+      if (sourceChanged) {
+        delete merged.maskPath;
+        delete merged.maskHash;
+        delete merged.productLayerPath;
+        delete merged.productLayerHash;
+        delete merged.maskUpdatedAt;
+      }
+      return merged;
     });
     if (assigned.size !== validSources.size) throw new BadRequestError('请为每张来源图分配一个 SKU');
     project.skus = nextSkus;

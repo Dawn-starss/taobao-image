@@ -67,6 +67,21 @@ export const patchProjectSchema = z.object({
   message: "至少提供一个需要更新的字段",
 });
 
+export const layoutTemplateSchema = z.enum(["clean", "editorial", "poster"]);
+
+export const layoutOverrideSchema = z.object({
+  templateId: layoutTemplateSchema.optional(),
+  headline: z.string().trim().max(60).optional(),
+  subline: z.string().trim().max(80).optional(),
+  productScale: z.number().min(0.5).max(1.4).optional(),
+  offsetX: z.number().int().min(-220).max(220).optional(),
+  offsetY: z.number().int().min(-220).max(220).optional(),
+}).strict();
+
+export const assetPatchSchema = z.object({
+  locked: z.boolean(),
+}).strict();
+
 export const regenerateAssetSchema = z.object({
   prompt: z.string().trim().min(1).max(4000).optional(),
 }).strict();

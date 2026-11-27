@@ -1,16 +1,20 @@
+import { existsSync } from 'node:fs';
 import { generateAiCopy, generateAiImage } from './ai.ts';
 import { getRuntimeConfig, type RuntimeConfig } from './config.ts';
 import { generateSafeCopy } from './copy.ts';
 import { AiNotConfiguredError, ConflictError } from './errors.ts';
 import { renderOfflineAsset } from './image.ts';
+import type { AssetLayout, LayoutOverride } from './layout.ts';
 import { resolveAssetSource, resolveHeroSource } from './project.ts';
 import { buildAssetPrompt } from './prompts.ts';
 import { NotFoundError, ProjectStore } from './store.ts';
-import type { Asset, ListingCopy, Project } from './types.ts';
+import type { Asset, ListingCopy, Project, Sku } from './types.ts';
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : '生成过程中发生未知错误';
 }
+
+interface RenderResult { provider: string; layout?: AssetLayout; reload?: true }
 
 export class GenerationService {
   private readonly active = new Set<string>();
@@ -29,6 +33,66 @@ export class GenerationService {
     if (this.active.has(project.id)) throw new ConflictError('该项目正在生成，请勿重复提交');
   }
 
+  private useAi(project: Project): boolean {
+    return project.generationMode === 'ai' || (project.generationMode === 'auto' && this.config().aiConfigured);
+  }
+
+  private skuForAsset(project: Project, asset: Asset): Sku {
+    const skuId = asset.skuIds?.[0] ?? project.heroSkuId;
+    const sku = project.skus.find((item) => item.id === skuId) ?? project.skus.find((item) => item.id === project.heroSkuId) ?? project.skus[0];
+    if (!sku) throw new Error('素材没有关联有效 SKU，请先检查 SKU 分组');
+    return sku;
+  }
+
+  /** 严格模式下优先使用已确认的不可变商品层；未确认时回退到原图（离线合成仍不改写原图）。 */
+  private productPath(project: Project, asset: Asset): string {
+    const sku = this.skuForAsset(project, asset);
+    if (sku.maskStatus === 'confirmed' && sku.productLayerPath) {
+      const layerPath = this.store.productLayerDiskPath(project.id, sku.id);
+      if (existsSync(layerPath)) return layerPath;
+    }
+    return this.store.sourcePath(project, resolveAssetSource(project, asset));
+  }
+
+  private defaultText(project: Project, asset: Asset): { headline: string; subline: string } {
+    const sku = this.skuForAsset(project, asset);
+    if (asset.kind === 'sku') {
+      const detail = [sku.facts.color, sku.facts.size].filter(Boolean).join(' · ');
+      return { headline: sku.name, subline: detail || '颜色与规格以下单选项为准' };
+    }
+    const style = project.brief.style || '日常搭配';
+    if (asset.kind === 'main') {
+      return {
+        headline: project.name || project.brief.category || '商品展示',
+        subline: [asset.role, style].filter(Boolean).join(' · '),
+      };
+    }
+    const firstPoint = project.copy?.sellingPoints?.[0]?.title;
+    return {
+      headline: firstPoint || asset.role,
+      subline: [asset.role, style].filter(Boolean).join(' · '),
+    };
+  }
+
+  private async render(project: Project, asset: Asset): Promise<RenderResult> {
+    const outputPath = this.store.assetPath(project.id, asset.id);
+    if (this.useAi(project)) {
+      const sourcePath = this.store.sourcePath(project, resolveAssetSource(project, asset));
+      await generateAiImage(sourcePath, outputPath, asset, this.config());
+      return { provider: 'ai:' + this.config().imageModel };
+    }
+    const text = this.defaultText(project, asset);
+    const result = await renderOfflineAsset({
+      productPath: this.productPath(project, asset),
+      outputPath,
+      asset,
+      brief: project.brief,
+      headline: text.headline,
+      subline: text.subline,
+    });
+    return { provider: 'sharp-offline', layout: result.layout };
+  }
+
   async startAll(id: string): Promise<Project> {
     const existing = await this.store.get(id);
     this.assertCanStart(existing);
@@ -40,6 +104,7 @@ export class GenerationService {
         project.progress = 0;
         delete project.error;
         for (const asset of project.assets) {
+          if (asset.locked) continue;
           asset.status = 'pending';
           asset.provider = 'pending';
           delete asset.error;
@@ -59,26 +124,10 @@ export class GenerationService {
       try {
         return await generateAiCopy(project, this.store.sourcePath(project, resolveHeroSource(project)), config);
       } catch (error) {
-        // Text generation is optional; always retain a safe, usable offline result.
         console.warn('[copy] AI 文案生成失败，已回退本地模板：', error instanceof Error ? error.message : error);
       }
     }
     return generateSafeCopy(project.brief);
-  }
-
-  private useAi(project: Project): boolean {
-    return project.generationMode === 'ai' || (project.generationMode === 'auto' && this.config().aiConfigured);
-  }
-
-  private async render(project: Project, asset: Asset): Promise<string> {
-    const outputPath = this.store.assetPath(project.id, asset.id);
-    const sourcePath = this.store.sourcePath(project, resolveAssetSource(project, asset));
-    if (this.useAi(project)) {
-      await generateAiImage(sourcePath, outputPath, asset, this.config());
-      return `ai:${this.config().imageModel}`;
-    }
-    await renderOfflineAsset({ sourcePath, outputPath, asset, brief: project.brief });
-    return 'sharp-offline';
   }
 
   private async runAll(id: string): Promise<void> {
@@ -90,20 +139,27 @@ export class GenerationService {
       for (let index = 0; index < initial.assets.length; index += 1) {
         const current = await this.store.get(id);
         const assetId = current.assets[index].id;
+        if (current.assets[index].locked) {
+          await this.store.update(id, (project) => {
+            project.progress = Math.round(((index + 1) / project.assets.length) * 100);
+          });
+          continue;
+        }
         const generating = await this.store.update(id, (project) => {
           const asset = project.assets.find((item) => item.id === assetId)!;
           asset.status = 'generating';
-          asset.provider = this.useAi(project) ? `ai:${this.config().imageModel}` : 'sharp-offline';
+          asset.provider = this.useAi(project) ? 'ai:' + this.config().imageModel : 'sharp-offline';
           delete asset.error;
           project.progress = Math.round((index / project.assets.length) * 100);
         });
         const asset = generating.assets.find((item) => item.id === assetId)!;
         try {
-          const provider = await this.render(generating, asset);
+          const result = await this.render(generating, asset);
           await this.store.update(id, (project) => {
             const target = project.assets.find((item) => item.id === assetId)!;
             target.status = 'completed';
-            target.provider = provider;
+            target.provider = result.provider;
+            if (result.layout) target.layout = result.layout;
             project.progress = Math.round(((index + 1) / project.assets.length) * 100);
           });
         } catch (error) {
@@ -119,7 +175,7 @@ export class GenerationService {
         const failures = project.assets.filter((asset) => asset.status === 'failed');
         project.status = failures.length ? 'failed' : 'completed';
         project.progress = 100;
-        if (failures.length) project.error = `${failures.length} 张图片生成失败，可逐张重试。`;
+        if (failures.length) project.error = failures.length + ' 张图片生成失败，可逐张重试。';
         else delete project.error;
       });
     } catch (error) {
@@ -135,6 +191,7 @@ export class GenerationService {
     this.assertCanStart(existing);
     const original = existing.assets.find((asset) => asset.id === assetId);
     if (!original) throw new NotFoundError('素材不存在');
+    if (original.locked) throw new ConflictError('该素材已锁定，请先解锁再重新生成');
     this.active.add(projectId);
     let snapshot: Project;
     try {
@@ -158,13 +215,14 @@ export class GenerationService {
     const project = await this.store.get(projectId);
     const asset = project.assets.find((item) => item.id === assetId)!;
     try {
-      const provider = await this.render(project, asset);
+      const result = await this.render(project, asset);
       await this.store.update(projectId, (latest) => {
         const target = latest.assets.find((item) => item.id === assetId)!;
         target.status = 'completed';
-        target.provider = provider;
+        target.provider = result.provider;
+        if (result.layout) target.layout = result.layout;
         latest.progress = Math.round((latest.assets.filter((item) => item.status === 'completed').length / latest.assets.length) * 100);
-        latest.status = latest.assets.every((item) => item.status === 'completed') ? 'completed' : 'draft';
+        latest.status = latest.assets.every((item) => item.status === 'completed' || item.locked) ? 'completed' : 'draft';
       });
     } catch (error) {
       await this.store.update(projectId, (latest) => {
@@ -175,6 +233,44 @@ export class GenerationService {
         latest.error = errorMessage(error);
       });
     }
+  }
+
+  /** 本地重排：只重新合成背景、阴影、锁定商品层与文字，不请求任何图像模型。 */
+  async relayout(projectId: string, assetId: string, override: LayoutOverride): Promise<Project> {
+    const project = await this.store.get(projectId);
+    if (this.active.has(projectId)) throw new ConflictError('该项目正在生成，请稍后再调整排版');
+    const asset = project.assets.find((item) => item.id === assetId);
+    if (!asset) throw new NotFoundError('素材不存在');
+    if (asset.locked) throw new ConflictError('该素材已锁定，请先解锁再调整排版');
+    const text = this.defaultText(project, asset);
+    const result = await renderOfflineAsset({
+      productPath: this.productPath(project, asset),
+      outputPath: this.store.assetPath(project.id, asset.id),
+      asset,
+      brief: project.brief,
+      headline: text.headline,
+      subline: text.subline,
+      layoutOverride: override,
+    });
+    return this.store.update(projectId, (latest) => {
+      const target = latest.assets.find((item) => item.id === assetId)!;
+      target.layout = result.layout;
+      target.status = 'completed';
+      target.provider = 'sharp-local';
+      delete target.error;
+      if (latest.status !== 'generating') {
+        latest.status = latest.assets.every((item) => item.status === 'completed' || item.locked) ? 'completed' : 'draft';
+      }
+    });
+  }
+
+  async setAssetLock(projectId: string, assetId: string, locked: boolean): Promise<Project> {
+    const project = await this.store.get(projectId);
+    if (!project.assets.some((item) => item.id === assetId)) throw new NotFoundError('素材不存在');
+    return this.store.update(projectId, (latest) => {
+      const target = latest.assets.find((item) => item.id === assetId)!;
+      if (locked) target.locked = true; else delete target.locked;
+    });
   }
 
   async deleteProject(projectId: string): Promise<void> {
