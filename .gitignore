@@ -1,0 +1,25 @@
+# Dependencies
+node_modules/
+
+# Build output and caches
+dist/
+build/
+coverage/
+.vite/
+*.tsbuildinfo
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+data/
+.launcher/
+*.log
+logs/
+*.pid
+
+# Editor / OS files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
