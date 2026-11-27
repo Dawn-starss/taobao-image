@@ -133,8 +133,11 @@ export class GenerationService {
   private async runAll(id: string): Promise<void> {
     try {
       const initial = await this.store.get(id);
-      const copy = await this.makeCopy(initial);
-      await this.store.update(id, (project) => { project.copy = copy; });
+      // 已应用创意方案时保留方案文案，批量生成只补图片，不覆盖人工/方案文案。
+      if (!initial.copy) {
+        const copy = await this.makeCopy(initial);
+        await this.store.update(id, (project) => { project.copy = copy; });
+      }
 
       for (let index = 0; index < initial.assets.length; index += 1) {
         const current = await this.store.get(id);

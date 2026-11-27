@@ -3,7 +3,7 @@ import { BadRequestError } from './errors.ts';
 import { ASSET_DEFINITIONS, buildAssetPrompt } from './prompts.ts';
 import type { Asset, AssetKind, AssetPlan, Project, Sku, SkuInput, UploadedImage } from './types.ts';
 
-export const PROJECT_SCHEMA_VERSION = 2;
+export const PROJECT_SCHEMA_VERSION = 3;
 export const DEFAULT_ASSET_PLAN: AssetPlan = { main: 5, detail: 10, skuPerSku: 1 };
 export const DEFAULT_UNCONFIRMED_FIELDS = ['材质', '尺寸', '价格', '库存'];
 
@@ -127,6 +127,7 @@ export function applyProjectStructure(project: Project, patch: ProjectStructureP
   project.heroSkuId = heroSkuId;
   if (patch.assetPlan) project.assetPlan = patch.assetPlan;
   if (patch.skus || patch.heroSkuId !== undefined || patch.assetPlan) rebuildAssets(project);
+  project.schemaVersion = PROJECT_SCHEMA_VERSION;
 }
 
 export function migrateProject(input: Project): { project: Project; changed: boolean } {
@@ -174,6 +175,8 @@ export function migrateProject(input: Project): { project: Project; changed: boo
   }
   project.automationMode ??= 'one-click';
   project.consistencyMode ??= 'strict';
+  // 轻量定制的一句话需求是创意方向，不是商品事实；旧项目补齐为空字符串。
+  if (typeof project.brief.request !== 'string') project.brief.request = '';
   for (const asset of project.assets) {
     if (!Array.isArray(asset.skuIds)) asset.skuIds = [project.heroSkuId];
   }

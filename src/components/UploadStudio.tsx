@@ -1,11 +1,11 @@
 import { useRef, useState } from 'react'
 import { api } from '../lib/api'
-import type { AssetPlan, Brief, GenerationMode, Health, Project } from '../types'
+import type { AssetPlan, AutomationMode, Brief, ConsistencyMode, GenerationMode, Health, Project } from '../types'
 import { Icon } from './Icon'
 import { SettingsPanel } from './SettingsPanel'
 
 type PendingFile = { file: File; preview: string; id: string }
-const emptyBrief: Brief = { category: '', brand: '', style: '简约高级', audience: '', extraInfo: '' }
+const emptyBrief: Brief = { category: '', brand: '', style: '简约高级', audience: '', extraInfo: '', request: '' }
 
 export function UploadStudio({ projects, health, onOpen, onCreated, onDelete, onHealthChange, onOpenFreeform, notify }: {
   projects: Project[]; health: Health | null; onOpen: (project: Project) => void
@@ -17,6 +17,8 @@ export function UploadStudio({ projects, health, onOpen, onCreated, onDelete, on
   const [brief, setBrief] = useState<Brief>(emptyBrief)
   const [mode, setMode] = useState<GenerationMode>('auto')
   const [assetPlan, setAssetPlan] = useState<AssetPlan>({ main: 5, detail: 10, skuPerSku: 1 })
+  const [automationMode, setAutomationMode] = useState<AutomationMode>('one-click')
+  const [consistencyMode, setConsistencyMode] = useState<ConsistencyMode>('strict')
   const [dragging, setDragging] = useState(false)
   const [busy, setBusy] = useState(false)
   const [showOptions, setShowOptions] = useState(false)
@@ -38,13 +40,24 @@ export function UploadStudio({ projects, health, onOpen, onCreated, onDelete, on
     if (!files.length || busy) return
     setBusy(true)
     try {
-      const created = await api.create(files.map(item => item.file), brief, mode, assetPlan)
-      if (files.length === 1) {
-        const generating = await api.generate(created.id)
+      const created = await api.create(files.map(item => item.file), brief, mode, assetPlan, automationMode, consistencyMode)
+      let project = created
+      if (automationMode !== 'advanced') {
+        try {
+          const planned = await api.createPlan(created.id, brief.request ?? '')
+          project = await api.applyPlan(planned.id)
+        } catch (error) {
+          notify('创意方案未应用：' + (error instanceof Error ? error.message : '未知错误') + '；已创建项目，可进入工作台手动规划')
+        }
+      }
+      if (automationMode === 'one-click' && files.length === 1) {
+        const generating = await api.generate(project.id)
         onCreated(generating)
       } else {
-        onCreated(created)
-        notify('请先确认 SKU 分组与主推款，再开始生成')
+        onCreated(project)
+        notify(automationMode === 'one-click' ? '请先确认 SKU 分组与主推款，再开始生成'
+          : automationMode === 'guided' ? '已按一句话需求生成方案，可在工作台预览后开始生成'
+          : '已创建项目，进入工作台可逐项调整创意与排版')
       }
     } catch (error) { notify(error instanceof Error ? error.message : '创建项目失败') }
     finally { setBusy(false) }
@@ -93,6 +106,20 @@ export function UploadStudio({ projects, health, onOpen, onCreated, onDelete, on
               <label>主图<input type="number" min="0" max="10" value={assetPlan.main} onChange={e => setAssetPlan(current => ({ ...current, main: Math.max(0, Math.min(10, Number(e.target.value))) }))}/><em>张</em></label>
               <label>详情屏<input type="number" min="0" max="30" value={assetPlan.detail} onChange={e => setAssetPlan(current => ({ ...current, detail: Math.max(0, Math.min(30, Number(e.target.value))) }))}/><em>张</em></label>
               <label>每款 SKU 图<input type="number" min="0" max="5" value={assetPlan.skuPerSku} onChange={e => setAssetPlan(current => ({ ...current, skuPerSku: Math.max(0, Math.min(5, Number(e.target.value))) }))}/><em>张</em></label>
+            </div>
+          </div>
+          <div className="automation-box">
+            <div className="automation-head"><strong>创作方式</strong><span>进入工作台后仍可调整</span></div>
+            <div className="automation-modes">
+              <button className={automationMode === 'one-click' ? 'active' : ''} onClick={() => setAutomationMode('one-click')}><strong>一键自动</strong><span>直接出图</span></button>
+              <button className={automationMode === 'guided' ? 'active' : ''} onClick={() => setAutomationMode('guided')}><strong>轻量定制</strong><span>一句需求</span></button>
+              <button className={automationMode === 'advanced' ? 'active' : ''} onClick={() => setAutomationMode('advanced')}><strong>高级编辑</strong><span>先建项目</span></button>
+            </div>
+            {automationMode === 'guided' && <label className="guided-request">一句话需求<input value={brief.request ?? ''} maxLength={200} onChange={e => setBrief(current => ({ ...current, request: e.target.value }))} placeholder="例如：突出礼盒感，背景更暖"/></label>}
+            <div className="consistency-row">
+              <span>一致性</span>
+              <button className={consistencyMode === 'strict' ? 'active' : ''} onClick={() => setConsistencyMode('strict')}>严格一致<em>商品像素来自原图</em></button>
+              <button className={consistencyMode === 'ai-creative' ? 'active' : ''} disabled={!health?.aiConfigured} title={health?.aiConfigured ? '模型自由构图，产物标记为 AI 创意图' : '需先在设置中配置图像生成模型'} onClick={() => setConsistencyMode('ai-creative')}>AI 自主<em>{health?.aiConfigured ? '模型自由构图' : '需配置图像模型'}</em></button>
             </div>
           </div>
           <button className="primary generate-button" disabled={!files.length || busy} onClick={submit}>{busy ? <><span className="spinner"/>正在创建项目…</> : <><Icon name="sparkles" size={19}/> 导入并生成全套素材 <Icon name="arrow" size={18}/></>}</button>

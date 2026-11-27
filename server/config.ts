@@ -5,6 +5,8 @@ export interface RuntimeConfig {
   textModel?: string;
   aiConfigured: boolean;
   textConfigured: boolean;
+  /** 只有显式配置视觉模型时才认为可读图；否则创意方案只能走文字/本地降级。 */
+  visionConfigured: boolean;
   requestTimeoutMs: number;
 }
 
@@ -25,6 +27,7 @@ export function getRuntimeConfig(env: NodeJS.ProcessEnv = process.env): RuntimeC
     textModel,
     aiConfigured: Boolean(apiKey && explicitImageModel),
     textConfigured: Boolean(apiKey && textModel),
+    visionConfigured: Boolean(apiKey && (env.AI_VISION_MODEL || env.OPENAI_VISION_MODEL)),
     requestTimeoutMs: Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? parsedTimeout : 180_000,
   };
 }

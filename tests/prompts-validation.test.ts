@@ -28,7 +28,8 @@ test('15 个标准素材定义尺寸和角色完整，提示词包含图生图�
 
 test('Brief 与 PATCH 项目输入严格校验', () => {
   assert.ok(briefSchema.safeParse(brief).success);
-  assert.ok(!briefSchema.safeParse({ ...brief, category: '' }).success);
+  assert.ok(briefSchema.safeParse({ ...brief, category: '' }).success);
+  assert.ok(!briefSchema.safeParse({ ...brief, category: '长'.repeat(41) }).success);
   assert.ok(!patchProjectSchema.safeParse({}).success);
   assert.ok(patchProjectSchema.safeParse({ name: '新项目' }).success);
   assert.ok(!patchProjectSchema.safeParse({ name: '' }).success);

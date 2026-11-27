@@ -3,7 +3,7 @@ import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promise
 import path from 'node:path';
 import sharp from 'sharp';
 import { DEFAULT_ASSET_PLAN, migrateProject, rebuildAssets } from './project.ts';
-import type { AssetPlan, Brief, GenerationMode, Project, UploadedImage } from './types.ts';
+import type { AssetPlan, AutomationMode, Brief, ConsistencyMode, GenerationMode, Project, UploadedImage } from './types.ts';
 
 export class NotFoundError extends Error {
   constructor(message = '项目不存在') {
@@ -17,6 +17,8 @@ interface CreateProjectInput {
   brief: Brief;
   generationMode: GenerationMode;
   assetPlan?: AssetPlan;
+  automationMode?: AutomationMode;
+  consistencyMode?: ConsistencyMode;
 }
 
 function safeId(id: string): string {
@@ -95,7 +97,7 @@ export class ProjectStore {
 
       const skuId = randomUUID();
       const project: Project = {
-        schemaVersion: 2,
+        schemaVersion: 3,
         id,
         name: [input.brief.brand, input.brief.category].filter(Boolean).join(' ') || '未命名商品',
         createdAt: now,
@@ -114,8 +116,8 @@ export class ProjectStore {
         }],
         heroSkuId: skuId,
         assetPlan: input.assetPlan ?? { ...DEFAULT_ASSET_PLAN },
-        automationMode: 'one-click',
-        consistencyMode: 'strict',
+        automationMode: input.automationMode ?? 'one-click',
+        consistencyMode: input.consistencyMode ?? 'strict',
         brief: input.brief,
         copy: null,
         assets: [],

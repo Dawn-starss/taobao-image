@@ -5,6 +5,7 @@ import { Icon } from './Icon'
 import { AssetCard } from './AssetCard'
 import { CopyPanel } from './CopyPanel'
 import { SkuManager } from './SkuManager'
+import { CreativePanel } from './CreativePanel'
 
 export function Studio({ project, health, onChange, onBack, notify }: {
   project: Project; health: Health | null; onChange: (project: Project) => void
@@ -28,6 +29,7 @@ export function Studio({ project, health, onChange, onBack, notify }: {
   const preview = project.assets.find(asset => asset.id === previewId) ?? null
 
   useEffect(() => { setName(project.name); setBrief(project.brief); setMode(project.generationMode); setStructureDirty(false) }, [project.id])
+  useEffect(() => { setBrief(current => ({ ...current, request: project.brief.request ?? '' })) }, [project.brief.request])
   useEffect(() => {
     if (!busy) return
     const timer = window.setInterval(() => api.project(project.id).then(onChange).catch(() => undefined), 1400)
@@ -116,6 +118,7 @@ export function Studio({ project, health, onChange, onBack, notify }: {
     {busy && <div className="global-progress"><div style={{ width: `${Math.max(project.progress, 2)}%` }}/><span><Icon name="sparkles" size={14}/> 正在生成素材，您可以先查看或编辑已完成的内容</span><strong>{project.progress}%</strong></div>}
     {project.status === 'failed' && project.error && <div className="error-banner"><span>{project.error}</span><button onClick={generateAll} disabled={structureDirty}>重试</button></div>}
     <SkuManager project={project} busy={busy} onChange={onChange} onDirtyChange={setStructureDirty} notify={notify}/>
+    <CreativePanel project={project} busy={busy} onChange={onChange} notify={notify}/>
     <main className="studio-workspace">
       <aside className="source-panel">
         <div className="panel-title"><h2>商品信息</h2><span>{project.sourceImages.length} 张原图</span></div>

@@ -8,7 +8,8 @@ import { readFileSync, writeFileSync, existsSync as fsExistsSync } from 'node:fs
 import { getRuntimeConfig, type RuntimeConfig } from './config.ts';
 import { AiNotConfiguredError, BadRequestError, ConflictError } from './errors.ts';
 import { GenerationService } from './generation.ts';
-import { assetPatchSchema, assetPlanSchema, createBriefSchema, firstValidationMessage, freeformRequestSchema, generationModeSchema, layoutOverrideSchema, patchProjectSchema, regenerateAssetSchema } from './schemas.ts';
+import { assetPatchSchema, assetPlanSchema, automationModeSchema, consistencyModeSchema, createBriefSchema, firstValidationMessage, freeformRequestSchema, generationModeSchema, layoutOverrideSchema, patchProjectSchema, planApplySchema, planRequestSchema, regenerateAssetSchema } from './schemas.ts';
+import { applyPlan, planProject } from './creative.ts';
 import { autoSkuMask, confirmSkuMask, maskFile, productLayerFile, saveSkuMask } from './masks.ts';
 import { applyProjectStructure } from './project.ts';
 import { NotFoundError, ProjectStore } from './store.ts';
@@ -120,6 +121,7 @@ export function createApp(options: AppOptions = {}) {
       ok: true,
       aiConfigured: current.aiConfigured,
       textConfigured: current.textConfigured,
+      visionConfigured: current.visionConfigured,
       mode: current.aiConfigured ? 'ai' : 'offline',
     });
   });
@@ -132,9 +134,14 @@ export function createApp(options: AppOptions = {}) {
     try {
       const brief = parseBrief(req.body.brief);
       const generationMode = generationModeSchema.parse(req.body.generationMode || 'auto');
+      const automationMode = automationModeSchema.parse(req.body.automationMode || 'one-click');
+      const consistencyMode = consistencyModeSchema.parse(req.body.consistencyMode || 'strict');
+      if (consistencyMode === 'ai-creative' && !config().aiConfigured) {
+        throw new BadRequestError('AI 自主模式需要先配置图像生成模型；否则请选择严格一致或离线合成，不能静默降级。');
+      }
       const assetPlan = req.body.assetPlan ? parseAssetPlan(req.body.assetPlan) : undefined;
       const files = (req.files ?? []) as Express.Multer.File[];
-      const project = await store.create({ files, brief, generationMode, assetPlan });
+      const project = await store.create({ files, brief, generationMode, assetPlan, automationMode, consistencyMode });
       res.status(201).json(project);
     } catch (error) {
       if (error instanceof ZodError || error instanceof BadRequestError) return next(error);
@@ -157,6 +164,13 @@ export function createApp(options: AppOptions = {}) {
       if (patch.name !== undefined) project.name = patch.name;
       if (patch.brief !== undefined) project.brief = patch.brief;
       if (patch.copy !== undefined) project.copy = patch.copy;
+      if (patch.automationMode !== undefined) project.automationMode = patch.automationMode;
+      if (patch.consistencyMode !== undefined) {
+        if (patch.consistencyMode === 'ai-creative' && !config().aiConfigured) {
+          throw new BadRequestError('AI 自主模式需要先配置图像生成模型；否则请选择严格一致或离线合成，不能静默降级。');
+        }
+        project.consistencyMode = patch.consistencyMode;
+      }
       if (changesStructure) applyProjectStructure(project, {
         skus: patch.skus,
         heroSkuId: patch.heroSkuId,
@@ -176,6 +190,33 @@ export function createApp(options: AppOptions = {}) {
 
   app.post('/api/projects/:id/copy/regenerate', async (req, res) => {
     res.json(await generation.regenerateCopy(req.params.id));
+  });
+
+  // 阶段三：创意方案（设计 DNA、主推款、分镜、文案）与能力检测。
+  app.get('/api/projects/:id/creative/capabilities', async (req, res) => {
+    await store.get(req.params.id);
+    const current = config();
+    res.json({ textAi: current.textConfigured, visionAi: current.visionConfigured, imageAi: current.aiConfigured });
+  });
+
+  app.post('/api/projects/:id/creative/plan', async (req, res) => {
+    const body = planRequestSchema.parse(req.body ?? {});
+    const project = await store.get(req.params.id);
+    if (project.status === 'generating') throw new ConflictError('项目正在生成，请稍后再生成创意方案');
+    const plan = await planProject(project, config(), { request: body.request, useTextAi: body.useTextAi });
+    res.json(await store.update(req.params.id, (latest) => {
+      latest.creativePlan = plan;
+      if (body.request !== undefined) latest.brief.request = body.request;
+    }));
+  });
+
+  app.post('/api/projects/:id/creative/apply', async (req, res) => {
+    planApplySchema.parse(req.body ?? {});
+    const project = await store.get(req.params.id);
+    if (project.status === 'generating') throw new ConflictError('项目正在生成，请稍后再应用创意方案');
+    if (!project.creativePlan) throw new BadRequestError('尚未生成创意方案，请先生成方案');
+    const plan = project.creativePlan;
+    res.json(await store.update(req.params.id, (latest) => applyPlan(latest, plan)));
   });
 
   // 阶段二：SKU 蒙版与不可变商品层。蒙版为 PNG（白=保留，黑=透明），不走 JSON。

@@ -16,6 +16,7 @@ const config: RuntimeConfig = {
   imageModel: 'unused',
   aiConfigured: false,
   textConfigured: false,
+  visionConfigured: false,
   requestTimeoutMs: 100,
 };
 

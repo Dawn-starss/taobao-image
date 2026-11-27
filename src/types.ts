@@ -15,7 +15,7 @@ export interface LayoutOverride {
 }
 
 export interface UploadedImage { id: string; name: string; url: string; size: number; mimeType: string }
-export interface Brief { category: string; brand: string; style: string; audience: string; extraInfo: string }
+export interface Brief { category: string; brand: string; style: string; audience: string; extraInfo: string; request?: string }
 export interface SellingPoint { title: string; description: string }
 export interface DetailSection { heading: string; body: string }
 export interface ListingCopy {
@@ -37,15 +37,33 @@ export interface Asset {
   url: string; status: AssetStatus; prompt: string; provider: string; skuIds: string[]; error?: string
   layout?: AssetLayout; locked?: boolean
 }
+export interface DesignDna {
+  name: string; concept: string; palette: string[]; lighting: string; scene: string
+  composition: string; props: string; typography: string; density: '克制' | '均衡' | '丰富'; copyAngle: string
+}
+export type PlanSource = 'local' | 'text-ai' | 'vision-ai'
+export interface PlanStoryboardItem {
+  assetId: string; kind: AssetKind; role: string; skuId?: string; purpose: string
+  templateId: LayoutTemplateId; headline: string; subline: string; prompt: string
+}
+export interface PlanOmission { field: string; reason: string }
+export interface PlanCapabilities { textAi: boolean; visionAi: boolean; imageAi: boolean }
+export interface CreativePlan {
+  version: 1; createdAt: string; source: PlanSource; seed: string; analysisNote: string
+  automationMode: AutomationMode; consistencyMode: ConsistencyMode
+  designDna: DesignDna; heroSkuId: string; heroReason: string; assetPlan: AssetPlan
+  storyboard: PlanStoryboardItem[]; copy: ListingCopy; omissions: PlanOmission[]
+  warnings: string[]; capabilities: PlanCapabilities; appliedAt?: string
+}
 export interface Project {
   schemaVersion: number; id: string; name: string; createdAt: string; updatedAt: string
   status: 'draft' | 'generating' | 'completed' | 'failed'
   sourceImages: UploadedImage[]; skus: Sku[]; heroSkuId: string; assetPlan: AssetPlan
   automationMode: AutomationMode; consistencyMode: ConsistencyMode
-  brief: Brief; copy: ListingCopy | null
+  brief: Brief; copy: ListingCopy | null; creativePlan?: CreativePlan
   assets: Asset[]; generationMode: GenerationMode; progress: number; error?: string
 }
-export interface Health { ok: boolean; aiConfigured: boolean; textConfigured: boolean; mode: string }
+export interface Health { ok: boolean; aiConfigured: boolean; textConfigured: boolean; visionConfigured?: boolean; mode: string }
 
 export interface MagpieProbe {
   online: boolean

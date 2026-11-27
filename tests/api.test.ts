@@ -16,6 +16,7 @@ const config: RuntimeConfig = {
   imageModel: 'unused',
   aiConfigured: false,
   textConfigured: false,
+  visionConfigured: false,
   requestTimeoutMs: 100,
 };
 
@@ -41,7 +42,7 @@ test('项目 API 可离线生成 16 张 JPG、导出 ZIP 并安全删除', { tim
   assert.equal(healthResponse.status, 200);
   const healthText = await healthResponse.text();
   assert.doesNotMatch(healthText, /never-send-this-secret|apiKey/);
-  assert.deepEqual(JSON.parse(healthText), { ok: true, aiConfigured: false, textConfigured: false, mode: 'offline' });
+  assert.deepEqual(JSON.parse(healthText), { ok: true, aiConfigured: false, textConfigured: false, visionConfigured: false, mode: 'offline' });
 
   const source = await sharp({ create: { width: 360, height: 280, channels: 3, background: '#b65b50' } }).png().toBuffer();
   const form = new FormData();
@@ -53,7 +54,7 @@ test('项目 API 可离线生成 16 张 JPG、导出 ZIP 并安全删除', { tim
   assert.equal(createdResponse.status, 201, createdText);
   let project = JSON.parse(createdText) as Project;
   assert.equal(project.status, 'draft');
-  assert.equal(project.schemaVersion, 2);
+  assert.equal(project.schemaVersion, 3);
   assert.equal(project.skus.length, 1);
   assert.equal(project.assets.length, 16);
   assert.equal(project.assets.filter((item) => item.kind === 'main').length, 5);

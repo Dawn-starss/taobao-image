@@ -3,11 +3,14 @@ import { z } from "zod";
 export const MAX_TITLE_LENGTH = 30;
 
 export const briefSchema = z.object({
-  category: z.string().trim().min(1, "请填写商品类目").max(40),
+  // 类目可以为空：零输入时由创意方案使用「商品」等中性称呼，不阻塞创建。
+  category: z.string().trim().max(40),
   brand: z.string().trim().max(40),
   style: z.string().trim().max(60),
   audience: z.string().trim().max(60),
   extraInfo: z.string().trim().max(1000),
+  // 一句话需求只影响创意方向，不作为商品事实参与文案。
+  request: z.string().trim().max(200).optional().default(""),
 }).strict();
 
 const titleSchema = z.string().trim().min(1).max(MAX_TITLE_LENGTH);
@@ -63,6 +66,8 @@ export const patchProjectSchema = z.object({
   skus: z.array(skuInputSchema).min(1).max(8).optional(),
   heroSkuId: z.string().min(1).optional(),
   assetPlan: assetPlanSchema.optional(),
+  automationMode: automationModeSchema.optional(),
+  consistencyMode: consistencyModeSchema.optional(),
 }).strict().refine((value) => Object.keys(value).length > 0, {
   message: "至少提供一个需要更新的字段",
 });
@@ -84,6 +89,15 @@ export const assetPatchSchema = z.object({
 
 export const regenerateAssetSchema = z.object({
   prompt: z.string().trim().min(1).max(4000).optional(),
+}).strict();
+
+export const planRequestSchema = z.object({
+  request: z.string().trim().max(200).optional(),
+  useTextAi: z.boolean().optional(),
+}).strict();
+
+export const planApplySchema = z.object({
+  reusePlan: z.boolean().optional(),
 }).strict();
 
 // 「自由创作」栏目的请求参数。multipart 表单值都是字符串，由 app.ts 转换后交给本 schema。
